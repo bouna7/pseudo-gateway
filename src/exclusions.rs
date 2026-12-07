@@ -85,6 +85,30 @@ const FORMES_JURIDIQUES: &[&str] = &[
     "sci", "snc", "srl", "bv", "ag",
 ];
 
+/// Mots génériques d'une raison sociale : ils décrivent une activité, ils ne
+/// nomment personne. Sur « Brightwood Consulting. », le modèle français ne
+/// retenait que « Consulting » — le nom restait en clair, sa seconde moitié
+/// devenait `[ORG_20]` (constaté le 07/12/2026).
+///
+/// Double usage, avec [`FORMES_JURIDIQUES`] :
+/// - seul, un tel mot n'est pas une organisation : il est écarté ;
+/// - précédé d'un nom propre, il le complète : la détection recule sur ce nom
+///   (voir `ner::completer_raison_sociale`) et masque l'ensemble.
+const MOTS_DE_RAISON_SOCIALE: &[&str] = &[
+    // anglais
+    "consulting", "group", "holding", "holdings", "hosting", "solutions", "studio", "studios",
+    "labs", "technologies", "technology", "tech", "software", "systems", "partners",
+    "associates", "agency", "company", "industries", "international", "media", "digital",
+    "logistics", "ventures", "enterprises", "global", "worldwide", "network", "networks",
+    "cloud", "design", "finance", "communications", "engineering", "institute", "foundation",
+    "services", "service",
+    // français
+    "conseil", "conseils", "groupe", "systemes", "associes", "agence", "compagnie", "societe",
+    "cabinet", "etablissements", "ets", "entreprise", "entreprises", "immobilier",
+    "transport", "transports", "communication", "ingenierie", "institut", "fondation",
+    "association",
+];
+
 /// Sigles techniques et de gestion qu'un document d'entreprise répète sans
 /// qu'ils désignent une organisation. Le modèle français prend volontiers un
 /// mot tout en capitales pour une entité (« CDI » en personne, mesuré le
@@ -140,6 +164,8 @@ static FACTURE: Lazy<HashSet<&'static str>> =
     Lazy::new(|| ensemble(&[COMPTABLES, FORMES_JURIDIQUES, SIGLES]));
 static FACTURE_OU_NOM: Lazy<HashSet<&'static str>> =
     Lazy::new(|| ensemble(&[COMPTABLES_AUSSI_DES_NOMS]));
+static RAISON_SOCIALE: Lazy<HashSet<&'static str>> =
+    Lazy::new(|| ensemble(&[FORMES_JURIDIQUES, MOTS_DE_RAISON_SOCIALE]));
 static CODES: Lazy<HashSet<&'static str>> = Lazy::new(|| ensemble(&[DEVISES_ISO, ETATS]));
 
 /// Dit si un mot, pris seul, ne peut pas être une donnée à masquer.
@@ -152,7 +178,34 @@ fn mot_ecarte(typ: &str, mot: &str) -> bool {
     let canonique = canonique.as_str();
     OUTILS.contains(canonique)
         || FACTURE.contains(canonique)
-        || (typ != "PERSON" && FACTURE_OU_NOM.contains(canonique))
+        || (typ != "PERSON"
+            && (FACTURE_OU_NOM.contains(canonique) || RAISON_SOCIALE.contains(canonique)))
+}
+
+/// Les mots d'une valeur qui comptent : au moins deux lettres.
+fn mots(value: &str) -> impl Iterator<Item = &str> {
+    value
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|mot| mot.chars().filter(|c| c.is_alphabetic()).count() >= 2)
+}
+
+/// Dit si un mot est un terme générique de raison sociale ou une forme
+/// juridique (« Consulting », « Group », « Inc », « SAS »).
+pub fn est_mot_de_raison_sociale(mot: &str) -> bool {
+    RAISON_SOCIALE.contains(normalize::base(mot).as_str())
+}
+
+/// Dit si une valeur n'est faite QUE de tels mots : c'est le signe que le
+/// modèle a retenu le suffixe d'une société et manqué son nom.
+pub fn est_un_suffixe_de_societe(value: &str) -> bool {
+    let mut vus = 0;
+    for mot in mots(value) {
+        if !est_mot_de_raison_sociale(mot) {
+            return false;
+        }
+        vus += 1;
+    }
+    vus > 0
 }
 
 /// Dit si une entité rendue par le NER est un faux positif connu, à ne pas
@@ -171,10 +224,7 @@ pub fn est_faux_positif(typ: &str, value: &str) -> bool {
     if value.chars().filter(|c| c.is_alphabetic()).count() < 2 {
         return true;
     }
-    value
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|mot| mot.chars().filter(|c| c.is_alphabetic()).count() >= 2)
-        .all(|mot| mot_ecarte(typ, mot))
+    mots(value).all(|mot| mot_ecarte(typ, mot))
 }
 
 #[cfg(test)]
@@ -236,6 +286,20 @@ mod tests {
         // Le nom entier, lui, reste une organisation à masquer.
         assert!(!est_faux_positif("ORG", "Brightwood Inc"));
         assert!(!est_faux_positif("ORG", "Miller & Sons LLC"));
+    }
+
+    /// « Consulting » seul n'est pas une organisation ; « Brightwood
+    /// Consulting » en est une.
+    #[test]
+    fn un_mot_generique_de_raison_sociale_seul_n_est_pas_une_organisation() {
+        for valeur in ["Consulting", "Group", "Conseil", "Solutions", "Digital Consulting"] {
+            assert!(est_faux_positif("ORG", valeur), "« {valeur} »");
+            assert!(est_un_suffixe_de_societe(valeur), "« {valeur} » est un suffixe");
+        }
+        assert!(!est_faux_positif("ORG", "Brightwood Consulting"));
+        assert!(!est_un_suffixe_de_societe("Brightwood Consulting"));
+        assert!(!est_un_suffixe_de_societe("VAT"));
+        assert!(!est_un_suffixe_de_societe("€"));
     }
 
     /// Un sigle technique n'est ni une organisation ni — adouci en « Cdi » par
@@ -301,6 +365,7 @@ mod tests {
             .iter()
             .chain(COMPTABLES)
             .chain(FORMES_JURIDIQUES)
+            .chain(MOTS_DE_RAISON_SOCIALE)
             .chain(SIGLES)
             .chain(COMPTABLES_AUSSI_DES_NOMS)
         {

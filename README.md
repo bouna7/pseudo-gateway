@@ -223,6 +223,12 @@ les pronoms et mots-outils, et toute valeur de moins de deux lettres — à cond
 valeur le soient (« Total TTC » est écarté, « Total Energies » reste masqué).
 Ce filtre ne touche ni les regex ni les `custom_terms`.
 
+Quand le modèle ne retient d'une société que son suffixe générique —
+« Consulting » dans « Brightwood Consulting », « LLC » dans « Miller & Sons
+LLC » —, la détection **recule sur le nom propre qui précède** et masque
+l'ensemble. Sans nom devant lui, ce suffixe reste un mot ordinaire et n'est pas
+masqué.
+
 Un terme — détecté ou fourni — ne se reconnaît qu'en **mot entier** : « Marie »
 ne masque plus le début de « Mariette ». Les écritures sans espaces (chinois,
 japonais, arabe…) ne sont pas concernées.

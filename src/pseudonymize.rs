@@ -919,26 +919,32 @@ mod tests {
     /// [LOC_12] (excl. [ORG_22]) €34.37
     /// [ORG_22] 20% €6.87
     /// ```
+    ///
+    /// Trois étaient des mots de facture. Le quatrième, « Consulting », était
+    /// la seconde moitié de « Brightwood Consulting » : le seul vrai nom du
+    /// document, dont la moitié qui identifie restait en clair.
     #[tokio::test]
-    async fn la_facture_de_demonstration_ressort_sans_faux_jeton() {
+    async fn la_facture_de_demonstration_ne_masque_que_le_nom_du_client() {
         let v = vault();
         let texte = "Invoice CloudNest Hosting\n\
                      No. 2026-001 · June 16, 2026 Web hosting provider (demo)\n\n\
                      Billed to\n\
-                     Brightwood Inc.\n\
-                     Austin, TX Amount\n\n\
+                     Brightwood Consulting.\n\
+                     Austin, TX\n\n\
+                     Description Amount\n\n\
                      Email hosting (5 mailboxes) €1.59\n\n\
                      VPS hosting (monthly plan) €7.99\n\n\
                      Dedicated server (monthly plan) €24.79\n\n\
                      Subtotal (excl. VAT) €34.37\n\
                      VAT 20% €6.87\n\
                      Total (incl. VAT) €41.24";
-        // Les quatre entités que le modèle français y voyait.
+        // Les quatre entités que le modèle français y voyait — la deuxième
+        // enjambait deux lignes, d'où l'en-tête « Description » avalé.
         let terms = termes_du_ner(
             texte,
             &[
-                ("ORGANIZATION", "Inc"),
-                ("ORGANIZATION", "TX"),
+                ("ORGANIZATION", "Consulting"),
+                ("ORGANIZATION", "TX\n\nDescription"),
                 ("LOCATION", "Subtotal"),
                 ("ORGANIZATION", "VAT"),
             ],
@@ -946,8 +952,13 @@ mod tests {
 
         let (clean, tokens) = v.pseudonymize("t1", texte, &terms).await.unwrap();
 
-        assert_eq!(clean, texte, "aucun de ces mots n'est une donnée");
-        assert!(tokens.is_empty(), "{tokens:?}");
+        assert_eq!(
+            clean,
+            texte.replace("Brightwood Consulting", "[ORG_1]"),
+            "seul le nom du client est une donnée"
+        );
+        assert_eq!(tokens, vec!["ORG_1".to_string()]);
+        assert_eq!(v.depseudonymize("t1", &clean).await.unwrap(), texte);
     }
 
     /// Bug du 07/12/2026 : « I présente », « I évoque » dans les réponses sur

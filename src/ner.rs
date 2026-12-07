@@ -252,13 +252,99 @@ pub fn to_terms(text: &str, entities: &[PresidioEntity]) -> Vec<(String, String)
         .iter()
         .filter_map(|e| {
             let typ = map_type(&e.entity_type)?;
-            let value = char_slice(text, e.start, e.end)?;
+            let start = if typ == "ORG" {
+                completer_raison_sociale(text, e.start, e.end)
+            } else {
+                e.start
+            };
+            let value = char_slice(text, start, e.end)?;
             if exclusions::est_faux_positif(typ, &value) {
                 return None;
             }
             Some((typ.to_string(), value))
         })
         .collect()
+}
+
+/// Nombre de mots sur lesquels une organisation peut reculer.
+const RECUL_MAX: usize = 4;
+
+/// Recule le début d'une organisation sur le nom propre qui la précède, quand
+/// le modèle n'en a retenu que le suffixe générique.
+///
+/// # Pourquoi
+///
+/// Le modèle français lit « Brightwood Consulting. » et ne rend que
+/// « Consulting » : le nom de la société partait en clair, et l'aperçu
+/// affichait « Brightwood [ORG_20]. » — la moitié qui n'identifie personne
+/// était masquée, celle qui identifie ne l'était pas (07/12/2026).
+///
+/// # Ce qui est repris
+///
+/// Les mots à capitale initiale qui précèdent immédiatement, sur la même
+/// ligne, séparés par une seule espace : « Brightwood », « Miller & Sons »
+/// devant « LLC ». Le recul s'arrête au premier mot en minuscules, au premier
+/// mot-outil ou mot de facture (« Invoice CloudNest Hosting » ne reprend pas
+/// « Invoice »), à une ponctuation, et au bout de [`RECUL_MAX`] mots.
+///
+/// Une valeur qui porte déjà un nom (« Acme Hosting ») n'est pas touchée. Et
+/// si le recul ne trouve aucun nom, la valeur reste un suffixe seul, que
+/// `est_faux_positif` écarte.
+fn completer_raison_sociale(text: &str, start: usize, end: usize) -> usize {
+    let Some(valeur) = char_slice(text, start, end) else {
+        return start;
+    };
+    if !exclusions::est_un_suffixe_de_societe(&valeur) {
+        return start;
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut debut = start; // ce qui est acquis
+    let mut curseur = start; // où en est l'exploration
+    for _ in 0..RECUL_MAX {
+        let Some(d) = mot_precedent(&chars, curseur) else {
+            break;
+        };
+        let mot: String = chars[d..curseur - 1].iter().collect();
+        // « & » relie deux noms : il n'est acquis que si un nom le précède.
+        if mot == "&" {
+            curseur = d;
+            continue;
+        }
+        if !est_un_nom_propre(&mot) {
+            break;
+        }
+        if !exclusions::est_mot_de_raison_sociale(&mot) && exclusions::est_faux_positif("ORG", &mot)
+        {
+            break;
+        }
+        curseur = d;
+        debut = d;
+    }
+    debut
+}
+
+/// Début du mot placé juste avant `pos`, s'il n'en est séparé que par une
+/// espace. `None` en début de ligne ou de texte.
+fn mot_precedent(chars: &[char], pos: usize) -> Option<usize> {
+    if pos < 2 || !matches!(chars[pos - 1], ' ' | '\u{a0}') {
+        return None;
+    }
+    let fin = pos - 1;
+    let mut i = fin;
+    while i > 0 && !chars[i - 1].is_whitespace() {
+        i -= 1;
+    }
+    (i < fin).then_some(i)
+}
+
+/// Un mot à capitale initiale, sans ponctuation collée : « Brightwood »,
+/// « Saint-Gobain », « O'Reilly » — pas « Dear, » ni « (Acme ».
+fn est_un_nom_propre(mot: &str) -> bool {
+    mot.chars().next().is_some_and(char::is_uppercase)
+        && mot.chars().filter(|c| c.is_alphabetic()).count() >= 2
+        && mot
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '\'' | '’' | '-'))
 }
 
 #[cfg(test)]
@@ -352,11 +438,97 @@ mod tests {
         assert!(noms_en_capitales("CDI chez Acme", &[entite("PERSON", 0, 3)]).is_empty());
     }
 
-    /// Entité sur la première occurrence de `valeur` dans un texte ASCII
-    /// (octets et caractères y coïncident).
+    /// Entité sur la première occurrence de `valeur`, en positions de
+    /// CARACTÈRES comme les rend Presidio — un « € » avant la valeur ne les
+    /// décale pas.
     fn entite_sur(texte: &str, typ: &str, valeur: &str) -> PresidioEntity {
-        let debut = texte.find(valeur).expect("la valeur est dans le texte");
-        entite(typ, debut, debut + valeur.len())
+        let octet = texte.find(valeur).expect("la valeur est dans le texte");
+        let debut = texte[..octet].chars().count();
+        entite(typ, debut, debut + valeur.chars().count())
+    }
+
+    fn org(valeur: &str) -> Vec<(String, String)> {
+        vec![("ORG".to_string(), valeur.to_string())]
+    }
+
+    /// Le cas du 07/12/2026 : « Brightwood [ORG_20]. » dans l'aperçu.
+    #[test]
+    fn un_suffixe_de_societe_reprend_le_nom_qui_le_precede() {
+        let texte = "Billed to\nBrightwood Consulting.\nAustin, TX";
+        let entites = [entite_sur(texte, "ORGANIZATION", "Consulting")];
+        assert_eq!(to_terms(texte, &entites), org("Brightwood Consulting"));
+
+        // Même chose pour une forme juridique, et à travers un « & ».
+        let texte = "Total due 41.24 €\nBrightwood Inc.";
+        assert_eq!(
+            to_terms(texte, &[entite_sur(texte, "ORGANIZATION", "Inc")]),
+            org("Brightwood Inc")
+        );
+        let texte = "Signed by Miller & Sons LLC today";
+        assert_eq!(
+            to_terms(texte, &[entite_sur(texte, "ORGANIZATION", "LLC")]),
+            org("Miller & Sons LLC")
+        );
+        // Les mots génériques intermédiaires sont repris avec le nom.
+        let texte = "chez Brightwood Digital Consulting";
+        assert_eq!(
+            to_terms(texte, &[entite_sur(texte, "ORGANIZATION", "Consulting")]),
+            org("Brightwood Digital Consulting")
+        );
+    }
+
+    /// Le recul ne reprend ni un mot de facture, ni un mot en minuscules, ni
+    /// un mot à ponctuation collée.
+    #[test]
+    fn le_recul_s_arrete_a_ce_qui_n_est_pas_un_nom() {
+        let texte = "Invoice CloudNest Hosting";
+        assert_eq!(
+            to_terms(texte, &[entite_sur(texte, "ORGANIZATION", "Hosting")]),
+            org("CloudNest Hosting")
+        );
+        let texte = "Dear, Brightwood Consulting";
+        assert_eq!(
+            to_terms(texte, &[entite_sur(texte, "ORGANIZATION", "Consulting")]),
+            org("Brightwood Consulting")
+        );
+        // Un « & » que rien de nommé ne précède n'est pas repris.
+        let texte = "terms & Sons LLC";
+        assert_eq!(
+            to_terms(texte, &[entite_sur(texte, "ORGANIZATION", "LLC")]),
+            org("Sons LLC")
+        );
+    }
+
+    /// Sans nom devant lui, un suffixe reste un mot ordinaire : rien n'est masqué.
+    #[test]
+    fn un_suffixe_sans_nom_devant_lui_n_est_pas_masque() {
+        for texte in [
+            "Consulting services are billed monthly.",
+            "our consulting and Hosting plans",
+            "Invoice Hosting",
+        ] {
+            let mot = if texte.contains("Consulting") { "Consulting" } else { "Hosting" };
+            assert!(
+                to_terms(texte, &[entite_sur(texte, "ORGANIZATION", mot)]).is_empty(),
+                "« {texte} »"
+            );
+        }
+    }
+
+    /// Une organisation que le modèle a rendue entière n'est pas étendue.
+    #[test]
+    fn une_organisation_deja_nommee_ne_recule_pas() {
+        let texte = "Contact Acme Hosting for details";
+        assert_eq!(
+            to_terms(texte, &[entite_sur(texte, "ORGANIZATION", "Acme Hosting")]),
+            org("Acme Hosting")
+        );
+        // Et seul le type ORG recule : un lieu reste où le modèle l'a posé.
+        let texte = "Brightwood Lyon";
+        assert_eq!(
+            to_terms(texte, &[entite_sur(texte, "LOCATION", "Lyon")]),
+            vec![("LOC".to_string(), "Lyon".to_string())]
+        );
     }
 
     /// Bug du 07/12/2026 : ce que le modèle français rend sur une facture
