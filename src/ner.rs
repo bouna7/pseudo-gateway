@@ -5,6 +5,7 @@
 //!   PRESIDIO_URL   (défaut http://127.0.0.1:5002)
 //!   PRESIDIO_LANG  (défaut en)
 
+use crate::exclusions;
 use once_cell::sync::Lazy;
 use serde::Deserialize;
 use std::time::Duration;
@@ -193,6 +194,9 @@ fn noms_en_capitales(original: &str, entities: &[PresidioEntity]) -> Vec<(String
         .filter(|e| e.entity_type == "PERSON")
         .filter_map(|e| char_slice(original, e.start, e.end))
         .filter(|v| v.split_whitespace().count() >= 2)
+        // « TOTAL TTC » adouci en « Total Ttc » a tout d'un prénom suivi d'un
+        // nom : même filtre que la première passe.
+        .filter(|v| !exclusions::est_faux_positif("PERSON", v))
         .map(|v| ("PERSON".to_string(), v))
         .collect()
 }
@@ -238,12 +242,20 @@ pub async fn enrichir(text: &str, terms: &mut Vec<crate::pseudonymize::CustomTer
 
 /// Convertit les entités Presidio en couples (type interne, valeur réelle),
 /// prêts à être jetonnés comme des `custom_terms`.
+///
+/// Les faux positifs connus du modèle sont écartés ici — vocabulaire de
+/// facture, devises, codes d'État, pronoms : voir [`crate::exclusions`]. C'est
+/// le seul point de passage des entités du NER vers le coffre, pour
+/// l'endpoint comme pour le proxy.
 pub fn to_terms(text: &str, entities: &[PresidioEntity]) -> Vec<(String, String)> {
     entities
         .iter()
         .filter_map(|e| {
             let typ = map_type(&e.entity_type)?;
             let value = char_slice(text, e.start, e.end)?;
+            if exclusions::est_faux_positif(typ, &value) {
+                return None;
+            }
             Some((typ.to_string(), value))
         })
         .collect()
@@ -338,6 +350,56 @@ mod tests {
         // Mesure du 31/10/2026 : « CDI » adouci en « Cdi » sort en PERSON.
         // Un nom de personne en tete de CV fait au moins deux mots.
         assert!(noms_en_capitales("CDI chez Acme", &[entite("PERSON", 0, 3)]).is_empty());
+    }
+
+    /// Entité sur la première occurrence de `valeur` dans un texte ASCII
+    /// (octets et caractères y coïncident).
+    fn entite_sur(texte: &str, typ: &str, valeur: &str) -> PresidioEntity {
+        let debut = texte.find(valeur).expect("la valeur est dans le texte");
+        entite(typ, debut, debut + valeur.len())
+    }
+
+    /// Bug du 07/12/2026 : ce que le modèle français rend sur une facture
+    /// anglaise. Seules les deux vraies entités doivent atteindre le coffre.
+    #[test]
+    fn les_faux_positifs_d_une_facture_n_atteignent_pas_le_coffre() {
+        let texte = "Acme Hosting, Austin, TX\nSubtotal 32.78 EUR\nVAT 20%";
+        let entites = [
+            entite_sur(texte, "ORGANIZATION", "Acme Hosting"),
+            entite_sur(texte, "LOCATION", "Austin"),
+            entite_sur(texte, "ORGANIZATION", "TX"),
+            entite_sur(texte, "LOCATION", "Subtotal"),
+            entite_sur(texte, "LOCATION", "EUR"),
+            entite_sur(texte, "ORGANIZATION", "VAT"),
+        ];
+        assert_eq!(
+            to_terms(texte, &entites),
+            vec![
+                ("ORG".to_string(), "Acme Hosting".to_string()),
+                ("LOC".to_string(), "Austin".to_string()),
+            ]
+        );
+    }
+
+    /// Bug du 07/12/2026 : le pronom anglais d'une transcription sortait en
+    /// PERSON, et les réponses affichaient « I présente ».
+    #[test]
+    fn un_pronom_n_atteint_pas_le_coffre() {
+        let texte = "I upload my invoice. Il presente le produit.";
+        let entites = [entite_sur(texte, "PERSON", "I"), entite_sur(texte, "PERSON", "Il")];
+        assert!(to_terms(texte, &entites).is_empty());
+    }
+
+    /// La seconde passe adoucit « TOTAL TTC » en « Total Ttc », que le modèle
+    /// peut lire comme un prénom suivi d'un nom.
+    #[test]
+    fn un_en_tete_de_facture_en_capitales_n_est_pas_un_nom() {
+        assert!(noms_en_capitales("TOTAL TTC", &[entite("PERSON", 0, 9)]).is_empty());
+        // Un vrai nom en capitales, lui, passe toujours.
+        assert_eq!(
+            noms_en_capitales("MAMADOU SOUMARE", &[entite("PERSON", 0, 15)]),
+            vec![("PERSON".to_string(), "MAMADOU SOUMARE".to_string())]
+        );
     }
 
     #[test]

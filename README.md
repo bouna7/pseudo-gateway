@@ -211,6 +211,21 @@ est hors service). Il ne reconnaît pas un code postal seul : `\d{5}` suivi d'un
 mot capitalisé attrape aussi « 35000 Euros ». Limites et choix détaillés en tête
 du module.
 
+Ce que le NER rend n'est pas jetonné tel quel (`src/exclusions.rs`). Le modèle
+français lit aussi les documents anglais, et y prend un mot capitalisé inconnu
+pour une entité : sur une facture, « Subtotal » sortait en `[LOC]`, « VAT » et
+« TX » en `[ORG]` ; dans une transcription, le pronom « I » sortait en
+`[PERSON]` et les réponses affichaient « I présente ». Sont donc écartés le
+vocabulaire de facture (anglais et français), les devises, les codes d'État
+américains et de province canadienne, les pronoms et mots-outils, et toute
+valeur de moins de deux lettres — à condition que **tous** les mots de la
+valeur le soient (« Total TTC » est écarté, « Total Energies » reste masqué).
+Ce filtre ne touche ni les regex ni les `custom_terms`.
+
+Un terme — détecté ou fourni — ne se reconnaît qu'en **mot entier** : « Marie »
+ne masque plus le début de « Mariette ». Les écritures sans espaces (chinois,
+japonais, arabe…) ne sont pas concernées.
+
 Avec Presidio actif, les `custom_terms` deviennent **optionnels** : plus besoin de
 lister les noms à la main. Variables d'environnement : `PRESIDIO_URL`
 (défaut `http://127.0.0.1:5002`), `PRESIDIO_LANG` (défaut `en` ; `fr` requiert

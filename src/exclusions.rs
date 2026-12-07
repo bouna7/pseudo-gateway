@@ -1,0 +1,266 @@
+//! Ce que la détection automatique (NER) ne doit jamais jetonner.
+//!
+//! # Pourquoi ce module existe
+//!
+//! Le modèle chargé dans Presidio est français (`fr_core_news_lg`), et il lit
+//! aussi les documents anglais. Sur une facture anglaise, un mot capitalisé
+//! qu'il ne connaît pas devient une entité : constaté le 07/12/2026, « Subtotal »
+//! sortait en `[LOC]`, « VAT » et « TX » en `[ORG]`, et le pronom « I » d'une
+//! transcription en `[PERSON]`.
+//!
+//! Deux dégâts, tous deux visibles par l'utilisateur :
+//!
+//! - le modèle de langage ne lit plus la facture (« [LOC_2] 24.79 [LOC_3] » ne
+//!   dit plus ce qui est un sous-total ni dans quelle devise) ;
+//! - un pronom devenu `[PERSON_4]` est repris par le modèle comme le nom de
+//!   l'orateur — « [PERSON_4] présente… » — et la restitution affiche
+//!   « I présente ».
+//!
+//! Aucun de ces mots n'est une donnée personnelle : les laisser en clair ne
+//! coûte rien à la confidentialité et rend le document lisible.
+//!
+//! # Ce qui n'est PAS filtré ici
+//!
+//! Les termes fournis par l'appelant (`custom_terms`) et les détecteurs à format
+//! strict (e-mail, IBAN, carte, téléphone, adresse) : l'appelant sait ce qu'il
+//! veut masquer, et une regex ne prend pas « Subtotal » pour un lieu.
+
+use crate::normalize;
+use once_cell::sync::Lazy;
+use std::collections::HashSet;
+
+/// Pronoms, articles, prépositions et formules de politesse (français et
+/// anglais), en forme canonique (minuscules, sans accents).
+const MOTS_OUTILS: &[&str] = &[
+    // français
+    "je", "tu", "il", "elle", "on", "nous", "vous", "ils", "elles", "moi", "toi", "lui", "eux",
+    "leur", "leurs", "me", "te", "se", "ce", "cet", "cette", "ces", "ca", "cela", "ceci", "mon",
+    "ma", "mes", "ton", "ta", "tes", "son", "sa", "ses", "notre", "nos", "votre", "vos", "le",
+    "la", "les", "un", "une", "des", "du", "de", "au", "aux", "et", "ou", "mais", "donc", "ni",
+    "car", "que", "qui", "quoi", "dont", "en", "dans", "sur", "sous", "par", "pour", "avec",
+    "sans", "chez", "vers", "oui", "non", "bonjour", "bonsoir", "salut", "merci", "cordialement",
+    "madame", "monsieur", "mademoiselle", "mme", "mlle", "mr", "mrs", "ms",
+    // anglais
+    "you", "he", "she", "it", "we", "they", "him", "her", "us", "them", "my", "your", "his",
+    "its", "our", "their", "mine", "yours", "this", "that", "these", "those", "the", "an", "and",
+    "or", "but", "of", "to", "in", "at", "by", "for", "from", "with", "without", "as", "is",
+    "are", "was", "were", "be", "yes", "no", "hello", "hi", "dear", "thanks", "thank", "regards",
+    "sincerely", "sir", "madam",
+];
+
+/// Vocabulaire de facture et de comptabilité qui n'est jamais un nom de
+/// personne. « Total » en fait partie : sur une facture, c'est le mot, pas le
+/// groupe pétrolier — le nom d'une société cotée n'est pas une donnée
+/// personnelle, on assume de ne plus le masquer quand il est écrit seul.
+const COMPTABLES: &[&str] = &[
+    // anglais
+    "subtotal", "sub", "total", "totals", "vat", "tax", "taxes", "gst", "hst", "pst", "invoice",
+    "invoices", "amount", "amounts", "quantity", "qty", "unit", "units", "description",
+    "discount", "balance", "due", "paid", "unpaid", "payment", "payments", "payable", "receipt",
+    "net", "gross", "credit", "debit", "fee", "fees", "charge", "charges", "item", "items",
+    "billing", "billed", "shipping", "order", "purchase", "po", "sku", "ref", "reference",
+    "number", "date", "period", "terms", "currency", "vendor", "customer", "supplier", "client",
+    "service", "services", "product", "products", "summary", "details", "notes", "memo",
+    "remittance", "account", "statement", "estimate", "quote", "proforma", "incl", "excl",
+    "including", "excluding",
+    // français
+    "soustotal", "tva", "ht", "ttc", "facture", "factures", "montant", "montants", "quantite",
+    "qte", "prix", "unitaire", "designation", "libelle", "remise", "solde", "paye", "payee",
+    "paiement", "reglement", "recu", "avoir", "acompte", "echeance", "taxe", "frais", "article",
+    "articles", "commande", "devis", "livraison", "numero", "periode", "conditions",
+    "fournisseur", "prestation", "prestations", "produit", "produits", "recapitulatif", "detail",
+    "brut", "rib", "bic", "swift", "iban", "siret", "siren", "ape", "naf", "rcs", "capital",
+    // noms de devises sans homonyme courant parmi les noms de personnes
+    "euro", "euros", "dollar", "dollars", "yen", "yuan", "dirham", "dirhams", "dinar", "dinars",
+    "cfa", "fcfa", "cent", "cents", "centime", "centimes",
+];
+
+/// Mots de facture qui sont AUSSI des noms de famille ou des prénoms (« Price »,
+/// « Sales », « Bill », « Mark »…).
+///
+/// Écartés seulement quand le modèle les a pris pour un lieu ou une
+/// organisation. S'il y a vu une personne, on masque : laisser passer un vrai
+/// « M. Price » coûterait plus cher que de masquer un en-tête de colonne.
+const COMPTABLES_AUSSI_DES_NOMS: &[&str] = &[
+    "price", "prices", "sale", "sales", "bill", "bills", "grant", "page", "cash", "rate", "rates",
+    "mark", "bank", "banks", "banque", "sterling", "franc", "francs", "rand", "penny", "pound",
+    "pounds", "livre", "livres", "real", "won", "day", "days",
+];
+
+/// Codes de devise ISO 4217. Comparés TELS QU'ÉCRITS, en capitales : « RON »
+/// est le leu roumain, « Ron » un prénom.
+const DEVISES_ISO: &[&str] = &[
+    "EUR", "USD", "GBP", "CHF", "CAD", "AUD", "NZD", "JPY", "CNY", "HKD", "SGD", "INR", "BRL",
+    "MXN", "ZAR", "SEK", "NOK", "DKK", "PLN", "CZK", "HUF", "RON", "BGN", "TRY", "RUB", "UAH",
+    "ILS", "AED", "SAR", "QAR", "KWD", "EGP", "MAD", "DZD", "TND", "XOF", "XAF", "NGN", "GHS",
+    "KES", "KRW", "THB", "IDR", "MYR", "PHP", "VND", "ARS", "CLP", "COP", "PEN",
+];
+
+/// Codes postaux des États américains et des provinces canadiennes, tels qu'une
+/// adresse les écrit (« Austin, TX 78701 »). Comparés en capitales, pour la
+/// même raison que les devises : « AL » est l'Alabama, « Al » un prénom.
+const ETATS: &[&str] = &[
+    // États-Unis
+    "AL", "AK", "AZ", "AR", "CA", "CO", "CT", "DE", "FL", "GA", "HI", "ID", "IL", "IN", "IA",
+    "KS", "KY", "LA", "ME", "MD", "MA", "MI", "MN", "MS", "MO", "MT", "NE", "NV", "NH", "NJ",
+    "NM", "NY", "NC", "ND", "OH", "OK", "OR", "PA", "RI", "SC", "SD", "TN", "TX", "UT", "VT",
+    "VA", "WA", "WV", "WI", "WY", "DC",
+    // Canada
+    "ON", "QC", "BC", "AB", "MB", "SK", "NS", "NB", "NL", "PE", "YT", "NT", "NU",
+];
+
+fn ensemble(listes: &[&[&'static str]]) -> HashSet<&'static str> {
+    listes.iter().flat_map(|l| l.iter().copied()).collect()
+}
+
+static OUTILS: Lazy<HashSet<&'static str>> = Lazy::new(|| ensemble(&[MOTS_OUTILS]));
+static FACTURE: Lazy<HashSet<&'static str>> = Lazy::new(|| ensemble(&[COMPTABLES]));
+static FACTURE_OU_NOM: Lazy<HashSet<&'static str>> =
+    Lazy::new(|| ensemble(&[COMPTABLES_AUSSI_DES_NOMS]));
+static CODES: Lazy<HashSet<&'static str>> = Lazy::new(|| ensemble(&[DEVISES_ISO, ETATS]));
+
+/// Dit si un mot, pris seul, ne peut pas être une donnée à masquer.
+fn mot_ecarte(typ: &str, mot: &str) -> bool {
+    // Un code s'écrit en capitales : on le compare avant tout repliage.
+    if CODES.contains(mot) {
+        return true;
+    }
+    let canonique = normalize::base(mot);
+    let canonique = canonique.as_str();
+    OUTILS.contains(canonique)
+        || FACTURE.contains(canonique)
+        || (typ != "PERSON" && FACTURE_OU_NOM.contains(canonique))
+}
+
+/// Dit si une entité rendue par le NER est un faux positif connu, à ne pas
+/// jetonner.
+///
+/// Une valeur est écartée quand **tous** ses mots le sont : « Total TTC » et
+/// « Unit Price » tombent, « Total Energies » et « Texas Instruments » restent
+/// masqués. Les chiffres et les lettres isolées ne comptent pas comme des
+/// mots (« N/A », « Invoice 2026 »).
+///
+/// Une valeur de moins de deux lettres est toujours écartée : un nom, un lieu
+/// ou une organisation ne tiennent pas en une lettre, alors que « I » — le
+/// pronom anglais — est précisément ce que le modèle français prend pour une
+/// personne.
+pub fn est_faux_positif(typ: &str, value: &str) -> bool {
+    if value.chars().filter(|c| c.is_alphabetic()).count() < 2 {
+        return true;
+    }
+    value
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|mot| mot.chars().filter(|c| c.is_alphabetic()).count() >= 2)
+        .all(|mot| mot_ecarte(typ, mot))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Les trois faux positifs relevés sur une facture anglaise le 07/12/2026,
+    /// sous le type que le modèle leur avait donné.
+    #[test]
+    fn le_vocabulaire_d_une_facture_n_est_pas_une_entite() {
+        for (typ, valeur) in [
+            ("LOC", "Subtotal"),
+            ("ORG", "VAT"),
+            ("ORG", "TX"),
+            ("LOC", "Sub-total"),
+            ("ORG", "Total TTC"),
+            ("ORG", "Unit Price"),
+            ("LOC", "Invoice Date"),
+            ("ORG", "TVA"),
+            ("LOC", "Sous-total HT"),
+            ("ORG", "N/A"),
+        ] {
+            assert!(est_faux_positif(typ, valeur), "{typ} « {valeur} » devait être écarté");
+        }
+    }
+
+    /// Une devise n'est ni un lieu ni une organisation. Tant que « EUR » était
+    /// jetonné, sa restitution dépendait du jeton que le modèle de langage
+    /// choisissait de recopier — d'où un « Europe » lu à la place de « EUR ».
+    #[test]
+    fn une_devise_n_est_pas_un_lieu() {
+        for valeur in ["EUR", "USD", "GBP", "CHF", "XOF", "euros", "Dollars", "€", "$"] {
+            assert!(est_faux_positif("LOC", valeur), "« {valeur} »");
+            assert!(est_faux_positif("ORG", valeur), "« {valeur} »");
+        }
+    }
+
+    /// Le pronom d'une transcription n'est pas l'orateur.
+    #[test]
+    fn un_pronom_n_est_pas_une_personne() {
+        for valeur in ["I", "Il", "il", "IL", "Elle", "Je", "He", "She", "We", "Nous", "Vous"] {
+            assert!(est_faux_positif("PERSON", valeur), "« {valeur} »");
+        }
+    }
+
+    #[test]
+    fn un_code_d_etat_n_est_pas_une_organisation() {
+        for valeur in ["TX", "CA", "NY", "FL", "DC", "QC"] {
+            assert!(est_faux_positif("ORG", valeur), "« {valeur} »");
+        }
+    }
+
+    /// Le garde-fou : rien de ce qui est une vraie donnée ne doit passer.
+    #[test]
+    fn une_vraie_donnee_reste_masquee() {
+        for (typ, valeur) in [
+            ("PERSON", "Jean Martin"),
+            ("PERSON", "MAMADOU SOUMARE"),
+            ("LOC", "Lyon"),
+            ("LOC", "Austin"),
+            ("LOC", "Europe"),
+            ("ORG", "Total Energies"),
+            ("ORG", "Texas Instruments"),
+            ("ORG", "Bank of America"),
+            ("ORG", "Acme Hosting"),
+            // Deux lettres qui ne sont pas un code d'État.
+            ("ORG", "HP"),
+        ] {
+            assert!(!est_faux_positif(typ, valeur), "{typ} « {valeur} » devait rester masqué");
+        }
+    }
+
+    /// « Price », « Sales », « Bill » sont des en-têtes de colonne ET des noms.
+    /// Lieu ou organisation : on écarte. Personne : on masque.
+    #[test]
+    fn un_mot_de_facture_qui_est_aussi_un_nom_reste_masque_s_il_designe_une_personne() {
+        for valeur in ["Price", "Sales", "Bill", "Mark"] {
+            assert!(est_faux_positif("ORG", valeur), "ORG « {valeur} »");
+            assert!(!est_faux_positif("PERSON", valeur), "PERSON « {valeur} »");
+        }
+        assert!(!est_faux_positif("PERSON", "Bill Price"));
+    }
+
+    /// Un code ne se reconnaît qu'en capitales : « Ron » et « Al » sont des
+    /// prénoms, « RON » et « AL » une devise et un État.
+    #[test]
+    fn un_code_ne_se_lit_qu_en_capitales() {
+        assert!(est_faux_positif("ORG", "RON"));
+        assert!(!est_faux_positif("PERSON", "Ron"));
+        assert!(est_faux_positif("ORG", "AL"));
+        assert!(!est_faux_positif("PERSON", "Al"));
+    }
+
+    /// Une liste qui contiendrait une majuscule ou un accent ne serait jamais
+    /// atteinte : la comparaison porte sur la forme canonique.
+    #[test]
+    fn les_listes_de_mots_sont_en_forme_canonique() {
+        for mot in MOTS_OUTILS
+            .iter()
+            .chain(COMPTABLES)
+            .chain(COMPTABLES_AUSSI_DES_NOMS)
+        {
+            assert_eq!(normalize::base(mot), *mot, "« {mot} » n'est pas en forme canonique");
+        }
+        for code in DEVISES_ISO.iter().chain(ETATS) {
+            assert!(
+                code.chars().all(|c| c.is_ascii_uppercase()),
+                "« {code} » doit être en capitales"
+            );
+        }
+    }
+}

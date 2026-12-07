@@ -71,6 +71,37 @@ pub fn jetons_presents(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// Lettre ou chiffre d'une écriture qui sépare ses mots par des espaces.
+///
+/// Les idéogrammes et les écritures sans casse (chinois, japonais, arabe,
+/// hébreu…) n'en sont pas : un nom chinois est collé à ses voisins sans que
+/// cela en fasse un fragment de mot, et lui imposer une frontière le
+/// laisserait partir en clair.
+fn lettre_de_mot(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c.is_lowercase() || c.is_uppercase()
+}
+
+/// Dit si la plage `[start, end)` tombe sur des frontières de mot.
+///
+/// Un terme ne se reconnaît qu'en mot entier. Sans cela, la valeur « I » —
+/// le pronom anglais, que le modèle français prend pour une personne —
+/// remplaçait le « I » de chaque « Il » : le contexte devenait
+/// « [PERSON_4]l présente », le modèle de langage reprenait le jeton comme un
+/// nom, et l'utilisateur lisait « I présente » (constaté le 07/12/2026 sur des
+/// réponses vidéo et audio). Même défaut, moins visible, pour « Marie » dans
+/// « Mariette » ou « Lyon » dans « Lyonnaise ».
+///
+/// Seule une jonction lettre-contre-lettre est refusée : un terme qui commence
+/// ou finit par une ponctuation n'a pas de frontière à respecter de ce côté.
+fn mot_entier(text: &str, start: usize, end: usize) -> bool {
+    let colle = |gauche: Option<char>, droite: Option<char>| {
+        matches!((gauche, droite), (Some(g), Some(d)) if lettre_de_mot(g) && lettre_de_mot(d))
+    };
+    let valeur = &text[start..end];
+    !colle(text[..start].chars().next_back(), valeur.chars().next())
+        && !colle(valeur.chars().next_back(), text[end..].chars().next())
+}
+
 /// Résultat détaillé d'une restitution.
 ///
 /// `non_resolus` est la part de vérité qui manquait : un jeton qu'aucune entrée
@@ -284,6 +315,10 @@ impl Vault {
                 continue;
             }
             for (start, sub) in text.match_indices(t.value.as_str()) {
+                // En mot entier seulement — voir `mot_entier`.
+                if !mot_entier(text, start, start + sub.len()) {
+                    continue;
+                }
                 hits.push(Hit {
                     start,
                     end: start + sub.len(),
@@ -796,6 +831,138 @@ mod tests {
             vec!["ORG_1".to_string()],
             "un même jeton non résolu ne doit être signalé qu'une fois"
         );
+    }
+
+    /// Convertit ce que rendrait Presidio en termes à jetonner, par le même
+    /// chemin que la passerelle (`ner::to_terms`, donc avec ses exclusions).
+    /// `valeurs` : (type Presidio, valeur), la valeur étant cherchée dans un
+    /// texte ASCII — octets et caractères y coïncident.
+    fn termes_du_ner(texte: &str, valeurs: &[(&str, &str)]) -> Vec<CustomTerm> {
+        let entites: Vec<crate::ner::PresidioEntity> = valeurs
+            .iter()
+            .map(|(typ, valeur)| {
+                let debut = texte.find(valeur).expect("la valeur est dans le texte");
+                crate::ner::PresidioEntity {
+                    entity_type: (*typ).to_string(),
+                    start: debut,
+                    end: debut + valeur.len(),
+                    score: 0.85,
+                }
+            })
+            .collect();
+        crate::ner::to_terms(texte, &entites)
+            .into_iter()
+            .map(|(typ, value)| CustomTerm { typ, value })
+            .collect()
+    }
+
+    /// Bug du 07/12/2026 : une facture anglaise lue par le modèle français.
+    ///
+    /// « Subtotal » sortait en `[LOC]`, « VAT » et « TX » en `[ORG]`, et la
+    /// devise en `[LOC]` : le modèle de langage recevait une facture dont les
+    /// libellés et la monnaie avaient disparu. Les vraies entités, elles,
+    /// doivent rester masquées.
+    #[tokio::test]
+    async fn une_facture_anglaise_garde_son_vocabulaire_et_sa_devise() {
+        let v = vault();
+        let texte = "Acme Hosting LLC - Austin, TX 78701\n\
+                     Hosted in Europe\n\
+                     Dedicated server 24.79 EUR\n\
+                     VPS Starter 7.99 EUR\n\
+                     Subtotal 32.78 EUR\n\
+                     VAT 20% 6.56 EUR";
+        let terms = termes_du_ner(
+            texte,
+            &[
+                ("ORGANIZATION", "Acme Hosting"),
+                ("LOCATION", "Austin"),
+                ("ORGANIZATION", "TX"),
+                ("LOCATION", "Europe"),
+                ("LOCATION", "EUR"),
+                ("LOCATION", "Subtotal"),
+                ("ORGANIZATION", "VAT"),
+            ],
+        );
+
+        let (clean, tokens) = v.pseudonymize("t1", texte, &terms).await.unwrap();
+
+        for intact in ["TX 78701", "24.79 EUR", "7.99 EUR", "Subtotal 32.78 EUR", "VAT 20%"] {
+            assert!(clean.contains(intact), "« {intact} » devait rester lisible : {clean}");
+        }
+        assert_eq!(
+            tokens,
+            vec!["ORG_1".to_string(), "LOC_1".to_string(), "LOC_2".to_string()],
+            "seuls l'éditeur, la ville et la région sont des données : {clean}"
+        );
+        assert!(!clean.contains("Acme Hosting") && !clean.contains("Austin"), "{clean}");
+
+        // La devise n'étant plus un jeton, aucune restitution ne peut la
+        // changer : « EUR » revient « EUR », et « Europe » ne revient que là
+        // où le modèle a écrit le jeton de l'Europe.
+        let reponse = v
+            .depseudonymize("t1", "The VPS costs 7.99 EUR. It is hosted in [LOC_2].")
+            .await
+            .unwrap();
+        assert_eq!(reponse, "The VPS costs 7.99 EUR. It is hosted in Europe.");
+        assert_eq!(v.depseudonymize("t1", &clean).await.unwrap(), texte);
+    }
+
+    /// Bug du 07/12/2026 : « I présente », « I évoque » dans les réponses sur
+    /// une vidéo ou un audio.
+    ///
+    /// Le modèle français étiquette le pronom anglais « I » comme une
+    /// personne. Jetonné, il était repris par le modèle de langage comme le
+    /// nom de l'orateur, et la restitution l'affichait tel quel.
+    #[tokio::test]
+    async fn le_pronom_d_une_transcription_ne_devient_pas_l_orateur() {
+        let v = vault();
+        let texte = "I upload my invoice and ask a question. Il presente RoostDrive.";
+        let terms = termes_du_ner(texte, &[("PERSON", "I"), ("PERSON", "Il")]);
+
+        assert!(terms.is_empty(), "un pronom n'est pas une personne");
+        let (clean, tokens) = v.pseudonymize("t1", texte, &terms).await.unwrap();
+        assert_eq!(clean, texte);
+        assert!(tokens.is_empty(), "{tokens:?}");
+    }
+
+    /// Second verrou du même bug : même fournie explicitement, une valeur ne
+    /// se reconnaît qu'en mot entier. Le « I » de « Il » et le « Marie » de
+    /// « Mariette » ne sont pas des occurrences du terme.
+    #[tokio::test]
+    async fn un_terme_ne_se_reconnait_qu_en_mot_entier() {
+        let v = vault();
+        let terms = vec![
+            CustomTerm {
+                typ: "PERSON".into(),
+                value: "I".into(),
+            },
+            CustomTerm {
+                typ: "PERSON".into(),
+                value: "Marie".into(),
+            },
+        ];
+        let texte = "Il présente la démo. I think Mariette et Marie sont là, l'Irlande aussi.";
+
+        let (clean, _) = v.pseudonymize("t1", texte, &terms).await.unwrap();
+
+        assert_eq!(
+            clean,
+            "Il présente la démo. [PERSON_1] think Mariette et [PERSON_2] sont là, l'Irlande aussi."
+        );
+        assert_eq!(v.depseudonymize("t1", &clean).await.unwrap(), texte);
+    }
+
+    /// La frontière de mot ne vaut que pour les écritures qui séparent leurs
+    /// mots : un nom chinois, collé à ses voisins, doit rester masqué.
+    #[tokio::test]
+    async fn un_nom_dans_une_ecriture_sans_espaces_reste_masque() {
+        let v = vault();
+        let terms = vec![CustomTerm {
+            typ: "PERSON".into(),
+            value: "张伟".into(),
+        }];
+        let (clean, _) = v.pseudonymize("t1", "我是张伟的朋友", &terms).await.unwrap();
+        assert_eq!(clean, "我是[PERSON_1]的朋友");
     }
 
     /// Ce que l'isolation ne protège **pas**, et qu'il faut documenter.

@@ -23,6 +23,7 @@ mod app;
 mod auth;
 mod crypto;
 mod error;
+mod exclusions;
 mod extract;
 mod keys;
 mod ner;
