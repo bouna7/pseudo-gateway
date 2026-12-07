@@ -835,17 +835,19 @@ mod tests {
 
     /// Convertit ce que rendrait Presidio en termes à jetonner, par le même
     /// chemin que la passerelle (`ner::to_terms`, donc avec ses exclusions).
-    /// `valeurs` : (type Presidio, valeur), la valeur étant cherchée dans un
-    /// texte ASCII — octets et caractères y coïncident.
+    /// `valeurs` : (type Presidio, valeur). Presidio compte en CARACTÈRES, pas
+    /// en octets : les positions sont converties, pour qu'un « € » ou un « · »
+    /// placé avant la valeur ne les décale pas.
     fn termes_du_ner(texte: &str, valeurs: &[(&str, &str)]) -> Vec<CustomTerm> {
         let entites: Vec<crate::ner::PresidioEntity> = valeurs
             .iter()
             .map(|(typ, valeur)| {
-                let debut = texte.find(valeur).expect("la valeur est dans le texte");
+                let octet = texte.find(valeur).expect("la valeur est dans le texte");
+                let debut = texte[..octet].chars().count();
                 crate::ner::PresidioEntity {
                     entity_type: (*typ).to_string(),
                     start: debut,
-                    end: debut + valeur.len(),
+                    end: debut + valeur.chars().count(),
                     score: 0.85,
                 }
             })
@@ -905,6 +907,47 @@ mod tests {
             .unwrap();
         assert_eq!(reponse, "The VPS costs 7.99 EUR. It is hosted in Europe.");
         assert_eq!(v.depseudonymize("t1", &clean).await.unwrap(), texte);
+    }
+
+    /// La facture de démonstration telle que l'aperçu de confidentialité l'a
+    /// montrée en production le 07/12/2026 : « 4 masked item(s) · 1× LOC ·
+    /// 3× ORG », et aucun des quatre n'était une donnée.
+    ///
+    /// ```text
+    /// Brightwood [ORG_20].
+    /// Austin, [ORG_21] Amount
+    /// [LOC_12] (excl. [ORG_22]) €34.37
+    /// [ORG_22] 20% €6.87
+    /// ```
+    #[tokio::test]
+    async fn la_facture_de_demonstration_ressort_sans_faux_jeton() {
+        let v = vault();
+        let texte = "Invoice CloudNest Hosting\n\
+                     No. 2026-001 · June 16, 2026 Web hosting provider (demo)\n\n\
+                     Billed to\n\
+                     Brightwood Inc.\n\
+                     Austin, TX Amount\n\n\
+                     Email hosting (5 mailboxes) €1.59\n\n\
+                     VPS hosting (monthly plan) €7.99\n\n\
+                     Dedicated server (monthly plan) €24.79\n\n\
+                     Subtotal (excl. VAT) €34.37\n\
+                     VAT 20% €6.87\n\
+                     Total (incl. VAT) €41.24";
+        // Les quatre entités que le modèle français y voyait.
+        let terms = termes_du_ner(
+            texte,
+            &[
+                ("ORGANIZATION", "Inc"),
+                ("ORGANIZATION", "TX"),
+                ("LOCATION", "Subtotal"),
+                ("ORGANIZATION", "VAT"),
+            ],
+        );
+
+        let (clean, tokens) = v.pseudonymize("t1", texte, &terms).await.unwrap();
+
+        assert_eq!(clean, texte, "aucun de ces mots n'est une donnée");
+        assert!(tokens.is_empty(), "{tokens:?}");
     }
 
     /// Bug du 07/12/2026 : « I présente », « I évoque » dans les réponses sur

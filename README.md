@@ -217,8 +217,9 @@ pour une entité : sur une facture, « Subtotal » sortait en `[LOC]`, « VAT »
 « TX » en `[ORG]` ; dans une transcription, le pronom « I » sortait en
 `[PERSON]` et les réponses affichaient « I présente ». Sont donc écartés le
 vocabulaire de facture (anglais et français), les devises, les codes d'État
-américains et de province canadienne, les pronoms et mots-outils, et toute
-valeur de moins de deux lettres — à condition que **tous** les mots de la
+américains et de province canadienne, les formes juridiques écrites seules
+(« Inc », « SAS »), les sigles techniques courants (« VPS », « API », « CDI »),
+les pronoms et mots-outils, et toute valeur de moins de deux lettres — à condition que **tous** les mots de la
 valeur le soient (« Total TTC » est écarté, « Total Energies » reste masqué).
 Ce filtre ne touche ni les regex ni les `custom_terms`.
 

@@ -75,6 +75,28 @@ const COMPTABLES: &[&str] = &[
     "cfa", "fcfa", "cent", "cents", "centime", "centimes",
 ];
 
+/// Formes juridiques. Seule, une forme juridique ne nomme personne : sur
+/// « Brightwood Inc. », le modèle français ne retenait que « Inc » — le nom de
+/// la société restait en clair et son suffixe devenait `[ORG_20]` (constaté le
+/// 07/12/2026). « Brightwood Inc » détecté d'un seul tenant reste masqué :
+/// « brightwood » n'est dans aucune liste.
+const FORMES_JURIDIQUES: &[&str] = &[
+    "inc", "llc", "ltd", "corp", "co", "plc", "llp", "gmbh", "sas", "sasu", "sarl", "eurl",
+    "sci", "snc", "srl", "bv", "ag",
+];
+
+/// Sigles techniques et de gestion qu'un document d'entreprise répète sans
+/// qu'ils désignent une organisation. Le modèle français prend volontiers un
+/// mot tout en capitales pour une entité (« CDI » en personne, mesuré le
+/// 31/10/2026) ; masquer « VPS » dans une facture, c'est rendre la ligne
+/// introuvable pour qui demande « combien coûte le VPS ? ».
+const SIGLES: &[&str] = &[
+    "vps", "vpn", "ssl", "tls", "dns", "api", "pdf", "csv", "url", "http", "https", "ftp",
+    "ssh", "saas", "crm", "erp", "cdi", "cdd", "rh", "hr", "seo", "kpi", "faq", "rgpd", "gdpr",
+    "sms", "qr", "usb", "cpu", "ssd", "id", "ia", "ai", "kb", "mb", "gb", "tb", "ko", "mo",
+    "go",
+];
+
 /// Mots de facture qui sont AUSSI des noms de famille ou des prénoms (« Price »,
 /// « Sales », « Bill », « Mark »…).
 ///
@@ -114,7 +136,8 @@ fn ensemble(listes: &[&[&'static str]]) -> HashSet<&'static str> {
 }
 
 static OUTILS: Lazy<HashSet<&'static str>> = Lazy::new(|| ensemble(&[MOTS_OUTILS]));
-static FACTURE: Lazy<HashSet<&'static str>> = Lazy::new(|| ensemble(&[COMPTABLES]));
+static FACTURE: Lazy<HashSet<&'static str>> =
+    Lazy::new(|| ensemble(&[COMPTABLES, FORMES_JURIDIQUES, SIGLES]));
 static FACTURE_OU_NOM: Lazy<HashSet<&'static str>> =
     Lazy::new(|| ensemble(&[COMPTABLES_AUSSI_DES_NOMS]));
 static CODES: Lazy<HashSet<&'static str>> = Lazy::new(|| ensemble(&[DEVISES_ISO, ETATS]));
@@ -204,6 +227,31 @@ mod tests {
         }
     }
 
+    /// « Brightwood Inc. » : le modèle ne retenait que « Inc ».
+    #[test]
+    fn une_forme_juridique_seule_n_est_pas_une_organisation() {
+        for valeur in ["Inc", "LLC", "Ltd", "SAS", "SARL", "GmbH"] {
+            assert!(est_faux_positif("ORG", valeur), "« {valeur} »");
+        }
+        // Le nom entier, lui, reste une organisation à masquer.
+        assert!(!est_faux_positif("ORG", "Brightwood Inc"));
+        assert!(!est_faux_positif("ORG", "Miller & Sons LLC"));
+    }
+
+    /// Un sigle technique n'est ni une organisation ni — adouci en « Cdi » par
+    /// la seconde passe — une personne.
+    #[test]
+    fn un_sigle_technique_n_est_pas_une_entite() {
+        for valeur in ["VPS", "API", "PDF", "CDI", "RGPD", "SaaS"] {
+            assert!(est_faux_positif("ORG", valeur), "ORG « {valeur} »");
+            assert!(est_faux_positif("PERSON", valeur), "PERSON « {valeur} »");
+        }
+        // Un sigle qui EST le nom d'une organisation n'est pas dans la liste.
+        for valeur in ["SNCF", "IBM", "OVH"] {
+            assert!(!est_faux_positif("ORG", valeur), "« {valeur} » devait rester masqué");
+        }
+    }
+
     /// Le garde-fou : rien de ce qui est une vraie donnée ne doit passer.
     #[test]
     fn une_vraie_donnee_reste_masquee() {
@@ -252,6 +300,8 @@ mod tests {
         for mot in MOTS_OUTILS
             .iter()
             .chain(COMPTABLES)
+            .chain(FORMES_JURIDIQUES)
+            .chain(SIGLES)
             .chain(COMPTABLES_AUSSI_DES_NOMS)
         {
             assert_eq!(normalize::base(mot), *mot, "« {mot} » n'est pas en forme canonique");
