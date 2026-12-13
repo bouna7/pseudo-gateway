@@ -465,12 +465,28 @@ irm https://github.com/bouna7/pseudo-gateway/releases/latest/download/install.ps
 > `Out-File -Encoding ascii` (et non `>`) : la redirection de PowerShell écrit en
 > UTF-16, que le lecteur de `.env` ne sait pas lire.
 
+**Votre clé d'API est déjà là.** `gen-keys` écrit dans `.env` une ligne
+`GATEWAY_API_KEY=pgw_…` : c'est la clé à envoyer dans l'en-tête `X-Api-Key`.
+Il n'y a ni compte à créer ni console à ouvrir pour un premier appel :
+
+```bash
+curl -X POST http://localhost:8080/v1/pseudonymize -H "X-Api-Key: pgw_…" -H "Content-Type: application/json" -d '{"text":"Ecrire a marie.dupont@exemple.fr"}'
+```
+
+C'est **votre** clé, celle de l'exploitant : sans quota, et libre de son
+`tenant_id`. Pour ouvrir l'accès à quelqu'un d'autre, créez-lui un compte, qui
+aura sa propre clé `pgw_…`, ses limites et son espace de jetons cloisonné (voir
+« API publique » plus bas).
+
 Les scripts vérifient l'empreinte SHA-256 de l'archive. Le binaire lit sa
 configuration dans l'environnement ou dans un fichier `.env` du dossier courant
 (voir `.env.example`). `pseudo-gateway --help` liste les commandes.
 
 Par défaut, la documentation n'est pas publiée et la racine `/` ne répond rien :
 ajoutez `ENABLE_DOCS=true` au `.env` pour ouvrir `/docs` (`/` y redirige alors).
+De même la console d'administration `/admin/ui` répond « not found » tant que
+`ENABLE_ADMIN_UI=true` n'y figure pas. Après toute modification du `.env`,
+relancez le service (`docker compose up -d`, ou relancez le binaire).
 Sans Redis ni Presidio, le service démarre quand même : coffre en mémoire et
 détection par regex seule (e-mail, téléphone, IBAN, carte, numéro de sécurité sociale), sans les noms.
 

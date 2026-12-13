@@ -125,24 +125,48 @@ pseudo-gateway — passerelle de pseudonymisation chiffrée
 USAGE :
   pseudo-gateway            démarre le serveur (configuration : variables d'env ou .env)
   pseudo-gateway gen-keys   affiche des secrets neufs, prêts à coller dans .env
+                            (dont GATEWAY_API_KEY=pgw_…, votre clé d'API)
   pseudo-gateway --version  affiche la version
 
 Variables principales : PSEUDO_KEY_1, PSEUDO_INDEX_KEY, VAULT_STORE, REDIS_URL,
 GATEWAY_API_KEY, ADMIN_API_KEY, PUBLIC_SIGNUP, CORS_ALLOWED_ORIGINS, ENABLE_DOCS,
 PORT, BIND_ADDR, PRESIDIO_URL (voir .env.example).";
 
+/// Ce qu'affiche `gen-keys` : un `.env` complet, utilisable tel quel.
+///
+/// La clé d'API porte le préfixe `pgw_`, celui que toute la documentation
+/// donne à « la clé à mettre dans `X-Api-Key` » : qui vient d'installer la
+/// passerelle la reconnaît dans son `.env` sans avoir à créer de compte. C'est
+/// la clé interne de l'exploitant (`GATEWAY_API_KEY`), comparée avant toute
+/// recherche de compte. La clé d'administration prend de même `pga_`, comme
+/// celle que le service crée seul au premier démarrage.
+///
+/// Sortie ASCII : redirigeable telle quelle vers `.env`, y compris sous
+/// PowerShell 5.1.
+fn secrets_neufs() -> String {
+    format!(
+        "# pseudo-gateway gen-keys - secrets a garder hors de git\n\
+         PSEUDO_KEY_1={}\n\
+         PSEUDO_CURRENT_KEY_ID=1\n\
+         PSEUDO_INDEX_KEY={}\n\
+         # Votre cle d'API, prete a l'emploi : en-tete X-Api-Key de vos appels.\n\
+         GATEWAY_API_KEY={}{}\n\
+         # Cle d'administration : console /admin/ui et routes /admin/*.\n\
+         ADMIN_API_KEY=pga_{}\n",
+        accounts::random_hex(32),
+        accounts::random_hex(32),
+        accounts::KEY_PREFIX,
+        accounts::random_hex(24),
+        accounts::random_hex(24),
+    )
+}
+
 /// Sous-commandes hors serveur. Renvoie `true` si le processus doit s'arrêter.
 fn run_command() -> bool {
     match std::env::args().nth(1).as_deref() {
         None => false,
         Some("gen-keys") => {
-            // Sortie ASCII : redirigeable telle quelle vers .env, y compris sous PowerShell 5.1.
-            println!("# pseudo-gateway gen-keys - secrets a garder hors de git");
-            println!("PSEUDO_KEY_1={}", accounts::random_hex(32));
-            println!("PSEUDO_CURRENT_KEY_ID=1");
-            println!("PSEUDO_INDEX_KEY={}", accounts::random_hex(32));
-            println!("GATEWAY_API_KEY={}", accounts::random_hex(24));
-            println!("ADMIN_API_KEY={}", accounts::random_hex(24));
+            print!("{}", secrets_neufs());
             true
         }
         Some("--version" | "-V" | "version") => {
@@ -200,7 +224,31 @@ const HORS_COMPOSE: &[&str] = &["ALLOW_INSECURE", "BIND_ADDR", "PORT"];
 
 #[cfg(test)]
 mod tests {
-    use super::{auth_guard, HORS_COMPOSE, OPTIONS};
+    use super::{auth_guard, secrets_neufs, HORS_COMPOSE, OPTIONS};
+
+    /// Qui vient d'installer la passerelle cherche « sa clé pgw_ » dans le
+    /// `.env` : elle doit y être, sans compte à créer ni console à ouvrir.
+    #[test]
+    fn gen_keys_fournit_une_cle_d_api_reconnaissable() {
+        let sortie = secrets_neufs();
+        // Redirigée vers .env sous PowerShell 5.1 : rien que de l'ASCII.
+        assert!(sortie.is_ascii());
+        let valeur = |nom: &str| {
+            sortie
+                .lines()
+                .find_map(|l| l.strip_prefix(&format!("{nom}=")))
+                .unwrap_or_else(|| panic!("{nom} absente de la sortie"))
+                .to_string()
+        };
+        let api = valeur("GATEWAY_API_KEY");
+        assert!(api.starts_with("pgw_") && api.len() == 4 + 48, "{api}");
+        assert!(valeur("ADMIN_API_KEY").starts_with("pga_"));
+        assert_eq!(valeur("PSEUDO_KEY_1").len(), 64);
+        // Deux tirages ne se ressemblent pas : la clé n'est pas une constante.
+        assert_ne!(sortie, secrets_neufs());
+        // Chaque ligne est un commentaire ou une affectation : collable tel quel.
+        assert!(sortie.lines().all(|l| l.starts_with('#') || l.contains('=')));
+    }
 
     /// Une option ajoutée au code mais oubliée dans un compose est ignorée en
     /// silence : c'est ce qui est arrivé à ENABLE_ADMIN_UI, défini côté Dokploy

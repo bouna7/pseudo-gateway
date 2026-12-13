@@ -393,6 +393,50 @@ mod tests {
         )
     }
 
+    /// La clé que `gen-keys` écrit dans `.env` porte le préfixe des clés de
+    /// compte. Elle doit rester la clé interne : comparée avant toute recherche
+    /// de compte, elle ouvre l'API sans qu'aucun compte n'existe.
+    #[tokio::test]
+    async fn la_cle_d_installation_prefixee_pgw_ouvre_l_api_sans_compte() {
+        let mut st = state(0);
+        st.api_key = Some(Arc::new("pgw_cle_ecrite_par_gen_keys".into()));
+        let app = app(st);
+        let cle = Some(("x-api-key", "pgw_cle_ecrite_par_gen_keys"));
+
+        let (s, p) = call(
+            &app,
+            "POST",
+            "/v1/pseudonymize",
+            cle,
+            json!({"text": "ecrire a a@b.co", "tenant_id": "demo"}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(p["text"], "ecrire a [EMAIL_1]");
+
+        let (s, r) = call(
+            &app,
+            "POST",
+            "/v1/depseudonymize",
+            cle,
+            json!({"text": "[EMAIL_1]", "tenant_id": "demo"}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(r["text"], "a@b.co");
+
+        // Une autre clé de même forme reste refusée.
+        let (s, _) = call(
+            &app,
+            "POST",
+            "/v1/pseudonymize",
+            Some(("x-api-key", "pgw_une_autre")),
+            json!({"text": "x"}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+    }
+
     async fn call(
         app: &Router,
         method: &str,

@@ -6,6 +6,7 @@
 #        curl -L -o .env https://github.com/bouna7/pseudo-gateway/releases/latest/download/env.example
 #   2. Générer des secrets et les coller dans .env :
 #        docker run --rm ghcr.io/bouna7/pseudo-gateway gen-keys
+#      La ligne GATEWAY_API_KEY=pgw_… est votre clé d'API (en-tête X-Api-Key).
 #   3. Démarrer :
 #        docker compose up -d
 #      API sur http://localhost:8080 (PGW_PORT pour changer), doc sur /docs si ENABLE_DOCS=true.
