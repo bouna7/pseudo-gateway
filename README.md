@@ -433,14 +433,33 @@ git tag v0.2.0 && git push origin v0.2.0
 ```
 
 **Option 1 — Docker, tout-en-un (Redis + Presidio + passerelle)** : aucune compilation.
+`gen-keys` écrit **directement** le fichier `.env` : il n'y a rien à copier ni à coller.
+
+**Linux / macOS**, dans un terminal :
 
 ```bash
 mkdir pseudo-gateway && cd pseudo-gateway
 curl -LO https://github.com/bouna7/pseudo-gateway/releases/latest/download/docker-compose.yml
-curl -L -o .env https://github.com/bouna7/pseudo-gateway/releases/latest/download/env.example
-docker run --rm ghcr.io/bouna7/pseudo-gateway gen-keys   # coller le résultat dans .env
+docker run --rm ghcr.io/bouna7/pseudo-gateway gen-keys > .env
 docker compose up -d                                      # http://localhost:8080
 ```
+
+**Windows**, dans PowerShell :
+
+```powershell
+mkdir pseudo-gateway; cd pseudo-gateway
+curl.exe -LO https://github.com/bouna7/pseudo-gateway/releases/latest/download/docker-compose.yml
+docker run --rm ghcr.io/bouna7/pseudo-gateway gen-keys | Out-File -Encoding ascii .env
+docker compose up -d
+```
+
+> Les clés doivent être **dans `.env` avant** `docker compose up`. Si elles n'ont
+> été qu'affichées à l'écran, la passerelle démarre sans elles, se crée sa
+> propre clé d'administration, et répond « clé invalide » à celles de l'écran.
+> Sur une installation neuve, on repart proprement avec `docker compose down -v`
+> puis les deux dernières commandes ci-dessus (`-v` efface le coffre : à ne
+> faire que s'il est vide). Les autres réglages sont décrits dans
+> [`.env.example`](.env.example) ; on les ajoute à la suite dans `.env`.
 
 **Option 2 — binaire seul** (sans Docker ; coffre mémoire ou Redis existant).
 Chaque système a **sa** commande : celle de Linux ne fonctionne pas dans

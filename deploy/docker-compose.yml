@@ -1,12 +1,13 @@
 # Installation « tout-en-un » sur n'importe quelle machine avec Docker
 # (Linux, Windows, macOS — x86_64 ou ARM64). Aucune compilation : images GHCR.
 #
-#   1. Dans un dossier vide, récupérer ce fichier et le modèle de config :
+#   1. Dans un dossier vide, récupérer ce fichier :
 #        curl -LO https://github.com/bouna7/pseudo-gateway/releases/latest/download/docker-compose.yml
-#        curl -L -o .env https://github.com/bouna7/pseudo-gateway/releases/latest/download/env.example
-#   2. Générer des secrets et les coller dans .env :
-#        docker run --rm ghcr.io/bouna7/pseudo-gateway gen-keys
+#   2. Écrire les secrets DIRECTEMENT dans .env (rien à copier-coller) :
+#        Linux / macOS :  docker run --rm ghcr.io/bouna7/pseudo-gateway gen-keys > .env
+#        PowerShell    :  docker run --rm ghcr.io/bouna7/pseudo-gateway gen-keys | Out-File -Encoding ascii .env
 #      La ligne GATEWAY_API_KEY=pgw_… est votre clé d'API (en-tête X-Api-Key).
+#      Les autres réglages (env.example, dans la même Release) s'ajoutent à la suite.
 #   3. Démarrer :
 #        docker compose up -d
 #      API sur http://localhost:8080 (PGW_PORT pour changer), doc sur /docs si ENABLE_DOCS=true.
