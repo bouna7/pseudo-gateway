@@ -440,8 +440,8 @@ git tag v0.2.0 && git push origin v0.2.0
 ```bash
 mkdir pseudo-gateway && cd pseudo-gateway
 curl -LO https://github.com/bouna7/pseudo-gateway/releases/latest/download/docker-compose.yml
-docker run --rm ghcr.io/bouna7/pseudo-gateway gen-keys > .env
-docker compose up -d                                      # http://localhost:8080
+docker run --rm --pull always ghcr.io/bouna7/pseudo-gateway gen-keys > .env
+docker compose up -d --pull always                        # http://localhost:8080
 ```
 
 **Windows**, dans PowerShell :
@@ -449,10 +449,14 @@ docker compose up -d                                      # http://localhost:808
 ```powershell
 mkdir pseudo-gateway; cd pseudo-gateway
 curl.exe -LO https://github.com/bouna7/pseudo-gateway/releases/latest/download/docker-compose.yml
-docker run --rm ghcr.io/bouna7/pseudo-gateway gen-keys | Out-File -Encoding ascii .env
-docker compose up -d
+docker run --rm --pull always ghcr.io/bouna7/pseudo-gateway gen-keys | Out-File -Encoding ascii .env
+docker compose up -d --pull always
 ```
 
+> `--pull always` télécharge la dernière version même si une image plus ancienne
+> est déjà sur la machine : sans lui, une réinstallation reprendrait l'ancienne
+> en silence, et `gen-keys` écrirait un `.env` à l'ancien format.
+>
 > Les clés doivent être **dans `.env` avant** `docker compose up`. Si elles n'ont
 > été qu'affichées à l'écran, la passerelle démarre sans elles, se crée sa
 > propre clé d'administration, et répond « clé invalide » à celles de l'écran.

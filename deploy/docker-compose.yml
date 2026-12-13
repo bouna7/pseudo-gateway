@@ -4,13 +4,13 @@
 #   1. Dans un dossier vide, récupérer ce fichier :
 #        curl -LO https://github.com/bouna7/pseudo-gateway/releases/latest/download/docker-compose.yml
 #   2. Écrire les secrets DIRECTEMENT dans .env (rien à copier-coller) :
-#        Linux / macOS :  docker run --rm ghcr.io/bouna7/pseudo-gateway gen-keys > .env
-#        PowerShell    :  docker run --rm ghcr.io/bouna7/pseudo-gateway gen-keys | Out-File -Encoding ascii .env
+#        Linux / macOS :  docker run --rm --pull always ghcr.io/bouna7/pseudo-gateway gen-keys > .env
+#        PowerShell    :  docker run --rm --pull always ghcr.io/bouna7/pseudo-gateway gen-keys | Out-File -Encoding ascii .env
 #      La ligne PGW_KEY=pgw_… est votre clé d'API (en-tête X-Api-Key) : un compte
 #      est créé avec elle au démarrage.
 #      Les autres réglages (env.example, dans la même Release) s'ajoutent à la suite.
 #   3. Démarrer :
-#        docker compose up -d
+#        docker compose up -d --pull always
 #      API sur http://localhost:8080 (PGW_PORT pour changer), documentation sur /docs,
 #      console sur /admin/ui (elle demande ADMIN_API_KEY, dans le même .env).
 #
