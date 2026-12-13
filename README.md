@@ -408,7 +408,7 @@ clé (`ALLOW_INSECURE=true` pour passer outre en local).
 | 4 | `VAULT_STORE=redis` avec persistance AOF | En mémoire, le coffre est perdu au redémarrage |
 | 5 | HTTPS, et `TRUST_PROXY=true` derrière Traefik / nginx | Les clés circuleraient en clair ; et les limites par IP se tromperaient de client |
 | 6 | `/admin/*` réservé à votre réseau, ou `ADMIN_API_KEY` longue et tournée régulièrement | Ces routes créent des comptes et des clés |
-| 7 | `ENABLE_DOCS` selon que vous publiez ou non votre documentation | Par défaut la doc est fermée et `/` ne répond rien |
+| 7 | `ENABLE_DOCS=false` et `ENABLE_ADMIN_UI=false` si vous ne publiez ni la documentation ni la console | Hors des fichiers compose de ce dépôt, les deux sont ouvertes par défaut |
 | 8 | Sauvegarde de Redis **et** des clés de chiffrement | Les blobs sans leur clé sont irrécupérables |
 
 La clé interne `GATEWAY_API_KEY` est une **clé maîtresse** : elle choisit
@@ -485,27 +485,35 @@ irm https://github.com/bouna7/pseudo-gateway/releases/latest/download/install.ps
 > UTF-16, que le lecteur de `.env` ne sait pas lire.
 
 **Votre clé d'API est déjà là.** `gen-keys` écrit dans `.env` une ligne
-`GATEWAY_API_KEY=pgw_…` : c'est la clé à envoyer dans l'en-tête `X-Api-Key`.
-Il n'y a ni compte à créer ni console à ouvrir pour un premier appel :
+`PGW_KEY=pgw_…` : c'est la clé à envoyer dans l'en-tête `X-Api-Key`. Au
+démarrage, le service crée avec elle un compte « Compte par défaut ». Il n'y a
+ni compte à créer ni console à ouvrir pour un premier appel :
 
 ```bash
 curl -X POST http://localhost:8080/v1/pseudonymize -H "X-Api-Key: pgw_…" -H "Content-Type: application/json" -d '{"text":"Ecrire a marie.dupont@exemple.fr"}'
 ```
 
-C'est **votre** clé, celle de l'exploitant : sans quota, et libre de son
-`tenant_id`. Pour ouvrir l'accès à quelqu'un d'autre, créez-lui un compte, qui
-aura sa propre clé `pgw_…`, ses limites et son espace de jetons cloisonné (voir
-« API publique » plus bas).
+Le même fichier contient `ADMIN_API_KEY=pga_…`, que demande la console
+<http://localhost:8080/admin/ui> : on y voit ce compte et sa consommation, et
+on y crée d'autres comptes, chacun avec sa clé, ses limites et son espace de
+jetons cloisonné (voir « API publique » plus bas). La documentation est sur
+<http://localhost:8080/docs>.
+
+Changer `PGW_KEY` plus tard n'ouvre pas un coffre vide : la nouvelle clé rejoint
+le même compte, et l'ancienne reste valable jusqu'à sa révocation dans la console.
 
 Les scripts vérifient l'empreinte SHA-256 de l'archive. Le binaire lit sa
 configuration dans l'environnement ou dans un fichier `.env` du dossier courant
 (voir `.env.example`). `pseudo-gateway --help` liste les commandes.
 
-Par défaut, la documentation n'est pas publiée et la racine `/` ne répond rien :
-ajoutez `ENABLE_DOCS=true` au `.env` pour ouvrir `/docs` (`/` y redirige alors).
-De même la console d'administration `/admin/ui` répond « not found » tant que
-`ENABLE_ADMIN_UI=true` n'y figure pas. Après toute modification du `.env`,
-relancez le service (`docker compose up -d`, ou relancez le binaire).
+La documentation (`/docs`, vers laquelle `/` redirige) et la console
+d'administration (`/admin/ui`) sont **ouvertes par défaut**. Sur une instance
+exposée à Internet, éteignez celles dont vous ne vous servez pas avec
+`ENABLE_DOCS=false` et `ENABLE_ADMIN_UI=false` dans `.env` : la racine ne
+répond alors plus rien. Les fichiers compose de production de ce dépôt
+(`docker-compose.yml`, `docker-compose.images.yml`) les éteignent déjà, sauf
+réglage contraire. Après toute modification du `.env`, relancez le service
+(`docker compose up -d`, ou relancez le binaire).
 Sans Redis ni Presidio, le service démarre quand même : coffre en mémoire et
 détection par regex seule (e-mail, téléphone, IBAN, carte, numéro de sécurité sociale), sans les noms.
 
@@ -529,7 +537,7 @@ librement son `tenant_id`, comme avant. Ne la donnez jamais à un tiers.
 | `GET /v1/me` | clé compte | Compte + consommation du mois (non décompté) |
 | `GET /signup` | aucune | **Page d'inscription** : l'utilisateur obtient sa clé lui-même (si `PUBLIC_SIGNUP=true`) |
 | `POST /v1/signup` | aucune | Inscription, limitée par IP et par `SIGNUP_INVITE_CODE` si défini |
-| `GET /admin/ui` | — (la page demande la clé) | **Console** : créer des comptes et des clés depuis un navigateur (`ENABLE_ADMIN_UI=true`) |
+| `GET /admin/ui` | — (la page demande la clé) | **Console** : créer des comptes et des clés depuis un navigateur (ouverte par défaut, `ENABLE_ADMIN_UI=false` pour l'éteindre) |
 | `POST/GET /admin/accounts`, `GET/PATCH /admin/accounts/{id}` | `X-Admin-Key` | Créer, lister, modifier, désactiver |
 | `POST /admin/accounts/{id}/keys`, `DELETE …/keys/{key_id}` | `X-Admin-Key` | Rotation / révocation de clé |
 | `GET /admin/accounts/{id}/espaces` | `X-Admin-Key` | Espaces de jetons du compte, et le `tenant_id` qui vise chacun |
@@ -559,7 +567,7 @@ service crée une clé au premier démarrage et l'affiche dans ses journaux :
 └──────────────────────────────────────────────────────────────┘
 ```
 
-Copiez-la, ouvrez `/admin/ui` (`ENABLE_ADMIN_UI=true`), et remplacez-la quand
+Copiez-la, ouvrez `/admin/ui`, et remplacez-la quand
 vous voulez depuis la console — c'est sans effet sur les comptes et les jetons.
 Un redémarrage ne la régénère pas. `ADMIN_BOOTSTRAP=false` désactive
 l'administration pour une instance purement interne.

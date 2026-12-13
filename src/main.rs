@@ -32,7 +32,9 @@ mod proxy;
 mod pseudonymize;
 mod store;
 
-use accounts::{AccountStore, Accounts, InMemoryAccountStore, PlanDefaults, RedisAccountStore};
+use accounts::{
+    AccountStore, Accounts, CompteParDefaut, InMemoryAccountStore, PlanDefaults, RedisAccountStore,
+};
 use app::{AppState, HttpConfig};
 use keys::{EnvKeyProvider, KeyProvider};
 use pseudonymize::Vault;
@@ -62,6 +64,12 @@ fn env_parse<T: std::str::FromStr>(name: &str, default: T) -> T {
 fn env_flag(name: &str) -> bool {
     env_opt(name)
         .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+}
+
+/// Drapeau **actif par défaut** : seule une valeur explicite l'éteint.
+fn env_flag_actif(name: &str) -> bool {
+    !env_opt(name)
+        .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"))
 }
 
 /// Refuse de démarrer sans aucune clé : `/depseudonymize` restitue des données
@@ -125,21 +133,23 @@ pseudo-gateway — passerelle de pseudonymisation chiffrée
 USAGE :
   pseudo-gateway            démarre le serveur (configuration : variables d'env ou .env)
   pseudo-gateway gen-keys   affiche des secrets neufs, prêts à coller dans .env
-                            (dont GATEWAY_API_KEY=pgw_…, votre clé d'API)
+                            (dont PGW_KEY=pgw_…, votre clé d'API)
   pseudo-gateway --version  affiche la version
 
 Variables principales : PSEUDO_KEY_1, PSEUDO_INDEX_KEY, VAULT_STORE, REDIS_URL,
-GATEWAY_API_KEY, ADMIN_API_KEY, PUBLIC_SIGNUP, CORS_ALLOWED_ORIGINS, ENABLE_DOCS,
+PGW_KEY, GATEWAY_API_KEY, ADMIN_API_KEY, PUBLIC_SIGNUP, CORS_ALLOWED_ORIGINS,
+ENABLE_DOCS, ENABLE_ADMIN_UI,
 PORT, BIND_ADDR, PRESIDIO_URL (voir .env.example).";
 
 /// Ce qu'affiche `gen-keys` : un `.env` complet, utilisable tel quel.
 ///
-/// La clé d'API porte le préfixe `pgw_`, celui que toute la documentation
-/// donne à « la clé à mettre dans `X-Api-Key` » : qui vient d'installer la
-/// passerelle la reconnaît dans son `.env` sans avoir à créer de compte. C'est
-/// la clé interne de l'exploitant (`GATEWAY_API_KEY`), comparée avant toute
-/// recherche de compte. La clé d'administration prend de même `pga_`, comme
-/// celle que le service crée seul au premier démarrage.
+/// `PGW_KEY` est **la** clé d'API de l'installation : au démarrage, le service
+/// crée un compte avec elle (voir `Accounts::assurer_compte_par_defaut`). Qui
+/// vient d'installer la passerelle la trouve dans son `.env`, sans console à
+/// ouvrir ni appel d'administration. La clé d'administration porte `pga_`,
+/// comme celle que le service crée seul au premier démarrage. La clé interne
+/// `GATEWAY_API_KEY` reste une suite hexadécimale : elle n'est pas une clé de
+/// compte et ne doit pas en avoir l'air.
 ///
 /// Sortie ASCII : redirigeable telle quelle vers `.env`, y compris sous
 /// PowerShell 5.1.
@@ -149,13 +159,21 @@ fn secrets_neufs() -> String {
          PSEUDO_KEY_1={}\n\
          PSEUDO_CURRENT_KEY_ID=1\n\
          PSEUDO_INDEX_KEY={}\n\
-         # Votre cle d'API, prete a l'emploi : en-tete X-Api-Key de vos appels.\n\
-         GATEWAY_API_KEY={}{}\n\
-         # Cle d'administration : console /admin/ui et routes /admin/*.\n\
-         ADMIN_API_KEY=pga_{}\n",
+         # VOTRE CLE D'API : en-tete X-Api-Key de vos appels. Au demarrage, le\n\
+         # service cree un compte \"Compte par defaut\" avec elle. Rien d'autre a faire.\n\
+         PGW_KEY={}{}\n\
+         # Cle d'administration : console /admin/ui et routes /admin/* (X-Admin-Key).\n\
+         ADMIN_API_KEY=pga_{}\n\
+         # Cle interne de vos propres services : sans quota, libre de son tenant_id.\n\
+         GATEWAY_API_KEY={}\n\
+         # Documentation (/docs) et console (/admin/ui) : ouvertes par defaut.\n\
+         # Sur une instance exposee a Internet, decommentez ces deux lignes.\n\
+         # ENABLE_DOCS=false\n\
+         # ENABLE_ADMIN_UI=false\n",
         accounts::random_hex(32),
         accounts::random_hex(32),
         accounts::KEY_PREFIX,
+        accounts::random_hex(24),
         accounts::random_hex(24),
         accounts::random_hex(24),
     )
@@ -193,6 +211,7 @@ const OPTIONS: &[&str] = &[
     "PSEUDO_INDEX_KEY",
     "MASTER_KEY",
     "GATEWAY_API_KEY",
+    "PGW_KEY",
     "ADMIN_API_KEY",
     "PUBLIC_SIGNUP",
     "SIGNUP_PER_IP_PER_HOUR",
@@ -240,9 +259,13 @@ mod tests {
                 .unwrap_or_else(|| panic!("{nom} absente de la sortie"))
                 .to_string()
         };
-        let api = valeur("GATEWAY_API_KEY");
+        let api = valeur("PGW_KEY");
         assert!(api.starts_with("pgw_") && api.len() == 4 + 48, "{api}");
         assert!(valeur("ADMIN_API_KEY").starts_with("pga_"));
+        // La clé interne n'est pas une clé de compte et n'en a pas la forme.
+        assert!(!valeur("GATEWAY_API_KEY").starts_with("pgw_"));
+        // Les deux réglages n'apparaissent qu'en commentaire : ouverts par défaut.
+        assert!(sortie.lines().all(|l| !l.starts_with("ENABLE_")));
         assert_eq!(valeur("PSEUDO_KEY_1").len(), 64);
         // Deux tirages ne se ressemblent pas : la clé n'est pas une constante.
         assert_ne!(sortie, secrets_neufs());
@@ -408,6 +431,31 @@ async fn main() {
         }
     }
 
+    // Compte par défaut : la clé `PGW_KEY` du fichier de configuration ouvre un
+    // compte dès le démarrage. La clé elle-même n'est jamais journalisée.
+    if let Some(cle) = env_opt("PGW_KEY") {
+        match &accounts {
+            Some(accounts) => match accounts.assurer_compte_par_defaut(&cle).await {
+                Ok(CompteParDefaut::Cree(id)) => tracing::info!(
+                    compte = %id,
+                    "compte par défaut créé : sa clé d'API est la valeur de PGW_KEY"
+                ),
+                Ok(CompteParDefaut::DejaPret(id)) => {
+                    tracing::info!(compte = %id, "compte par défaut prêt (clé PGW_KEY)")
+                }
+                Ok(CompteParDefaut::CleAjoutee(id)) => tracing::warn!(
+                    compte = %id,
+                    "PGW_KEY a changé : la nouvelle clé est ajoutée au compte par défaut. \
+                     L'ancienne reste valable — révoquez-la depuis la console si besoin."
+                ),
+                Err(e) => fail("PGW_KEY inutilisable", e),
+            },
+            None => tracing::warn!(
+                "PGW_KEY ignorée : les comptes sont désactivés (ADMIN_BOOTSTRAP=false sans ADMIN_API_KEY)"
+            ),
+        }
+    }
+
     let signup_per_hour = match (env_flag("PUBLIC_SIGNUP"), accounts.is_some()) {
         (true, true) => {
             let n = env_parse("SIGNUP_PER_IP_PER_HOUR", 5u64);
@@ -477,8 +525,12 @@ async fn main() {
                 .filter(|o| !o.is_empty())
                 .collect()
         }),
-        docs: env_flag("ENABLE_DOCS"),
-        admin_ui: env_flag("ENABLE_ADMIN_UI"),
+        // Actives par défaut : une installation neuve doit montrer quelque chose
+        // sur `/` et offrir sa console, sans variable à connaître. Une instance
+        // exposée les éteint explicitement (ENABLE_DOCS=false, ENABLE_ADMIN_UI=false),
+        // ce que font déjà les fichiers compose de production.
+        docs: env_flag_actif("ENABLE_DOCS"),
+        admin_ui: env_flag_actif("ENABLE_ADMIN_UI"),
         public_base_url: env_opt("PUBLIC_BASE_URL"),
     };
     if let Some(origins) = &http.cors_origins {

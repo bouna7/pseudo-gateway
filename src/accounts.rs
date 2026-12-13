@@ -29,6 +29,25 @@ pub const KEY_PREFIX: &str = "pgw_";
 
 /// Emplacement de l'empreinte de la clé d'administration dans le store.
 const META_ADMIN_KEY: &str = "admin_key_hash";
+/// Identifiant du compte créé au démarrage à partir de `PGW_KEY`.
+const META_COMPTE_PAR_DEFAUT: &str = "default_account_id";
+/// Nom donné à ce compte : c'est sous ce nom qu'il apparaît dans la console.
+pub const NOM_COMPTE_PAR_DEFAUT: &str = "Compte par défaut";
+/// Longueur minimale de la partie secrète d'une `PGW_KEY` (après `pgw_`).
+/// `gen-keys` en produit 48 ; en dessous de 24, la clé se devine trop vite.
+const LONGUEUR_MIN_CLE: usize = 24;
+
+/// Ce que [`Accounts::assurer_compte_par_defaut`] a trouvé ou fait.
+#[derive(Debug, PartialEq, Eq)]
+pub enum CompteParDefaut {
+    /// La clé ouvrait déjà un compte : rien n'a changé.
+    DejaPret(String),
+    /// Premier démarrage : le compte vient d'être créé avec cette clé.
+    Cree(String),
+    /// `PGW_KEY` a changé : la nouvelle clé a été ajoutée au compte existant.
+    /// L'ancienne reste valable tant qu'elle n'est pas révoquée.
+    CleAjoutee(String),
+}
 
 // ─── Modèle ─────────────────────────────────────────────────────────────────
 
@@ -437,6 +456,68 @@ impl Accounts {
             requests,
             monthly_quota: a.monthly_quota,
         })
+    }
+
+    // ── Compte par défaut ────────────────────────────────────────────────
+
+    /// Fait en sorte que la clé `PGW_KEY` du fichier de configuration ouvre un
+    /// compte, sans console ni appel d'administration.
+    ///
+    /// Qui installe la passerelle a ainsi **une** clé d'API, celle que
+    /// `gen-keys` a écrite dans son `.env`, et un vrai compte derrière : avec
+    /// ses limites, sa consommation et son espace de jetons, visible dans la
+    /// console comme les autres.
+    ///
+    /// Sans effet si la clé ouvre déjà un compte : appelable à chaque démarrage.
+    /// Si `PGW_KEY` a été changée, la nouvelle clé est **ajoutée** au même
+    /// compte plutôt que d'en créer un second : les jetons appartiennent au
+    /// compte, et un compte neuf ne saurait plus rien restituer de ce qui a
+    /// été masqué jusque-là.
+    pub async fn assurer_compte_par_defaut(&self, cle: &str) -> Result<CompteParDefaut, AppError> {
+        let secret = cle.strip_prefix(KEY_PREFIX).ok_or_else(|| {
+            AppError::BadRequest(format!("PGW_KEY doit commencer par « {KEY_PREFIX} »"))
+        })?;
+        if secret.len() < LONGUEUR_MIN_CLE
+            || !secret.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        {
+            return Err(AppError::BadRequest(format!(
+                "PGW_KEY trop courte ou mal formée : au moins {LONGUEUR_MIN_CLE} lettres, \
+                 chiffres, « _ » ou « - » après « {KEY_PREFIX} » (gen-keys en génère une)"
+            )));
+        }
+        if let Some(compte) = self.authenticate(cle).await? {
+            return Ok(CompteParDefaut::DejaPret(compte.id));
+        }
+        let hash = hash_key(cle);
+        let stockee = StoredKey {
+            key_id: hash[..12].to_string(),
+            hash,
+            created_at: now_secs(),
+        };
+        // Un compte par défaut existe déjà : la clé a changé dans la configuration.
+        if let Some(id) = self.store.get_meta(META_COMPTE_PAR_DEFAUT).await? {
+            if let Some(mut compte) = self.store.get(&id).await? {
+                compte.keys.push(stockee.clone());
+                self.store.put(&compte).await?;
+                self.store.bind_key(&stockee.hash, &compte.id).await?;
+                return Ok(CompteParDefaut::CleAjoutee(compte.id));
+            }
+        }
+        let compte = Account {
+            id: format!("acc_{}", random_hex(8)),
+            name: NOM_COMPTE_PAR_DEFAUT.to_string(),
+            email: None,
+            plan: self.defaults.plan.clone(),
+            rate_per_min: self.defaults.rate_per_min,
+            monthly_quota: self.defaults.monthly_quota,
+            disabled: false,
+            created_at: now_secs(),
+            keys: vec![stockee.clone()],
+        };
+        self.store.put(&compte).await?;
+        self.store.bind_key(&stockee.hash, &compte.id).await?;
+        self.store.put_meta(META_COMPTE_PAR_DEFAUT, &compte.id).await?;
+        Ok(CompteParDefaut::Cree(compte.id))
     }
 
     // ── Clé d'administration ─────────────────────────────────────────────
@@ -884,6 +965,68 @@ mod tests {
                 monthly_quota: quota,
             },
         )
+    }
+
+    const CLE_INSTALLATION: &str = "pgw_0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    /// `PGW_KEY` du `.env` : un compte existe dès le premier démarrage, et les
+    /// démarrages suivants ne le dupliquent pas.
+    #[tokio::test]
+    async fn la_cle_du_fichier_de_configuration_ouvre_un_compte_des_le_demarrage() {
+        let svc = service(60, 0);
+        assert!(svc.authenticate(CLE_INSTALLATION).await.unwrap().is_none());
+
+        let CompteParDefaut::Cree(id) =
+            svc.assurer_compte_par_defaut(CLE_INSTALLATION).await.unwrap()
+        else {
+            panic!("le premier démarrage doit créer le compte");
+        };
+        let compte = svc.authenticate(CLE_INSTALLATION).await.unwrap().unwrap();
+        assert_eq!(compte.id, id);
+        assert_eq!(compte.name, NOM_COMPTE_PAR_DEFAUT);
+        assert_eq!(compte.plan, "test");
+        // Seule l'empreinte est conservée, jamais la clé.
+        assert!(compte.keys.iter().all(|k| !k.hash.contains("0123456789abcdef")));
+
+        // Redémarrage : même compte, aucun doublon.
+        assert_eq!(
+            svc.assurer_compte_par_defaut(CLE_INSTALLATION).await.unwrap(),
+            CompteParDefaut::DejaPret(id)
+        );
+        assert_eq!(svc.list().await.unwrap().len(), 1);
+    }
+
+    /// Changer `PGW_KEY` ne doit pas ouvrir un coffre vide : la nouvelle clé
+    /// rejoint le même compte, donc le même espace de jetons.
+    #[tokio::test]
+    async fn changer_la_cle_garde_le_meme_compte() {
+        let svc = service(60, 0);
+        let CompteParDefaut::Cree(id) =
+            svc.assurer_compte_par_defaut(CLE_INSTALLATION).await.unwrap()
+        else {
+            panic!("création attendue");
+        };
+        let nouvelle = "pgw_ffffffffffffffffffffffffffffffffffffffffffffffff";
+        assert_eq!(
+            svc.assurer_compte_par_defaut(nouvelle).await.unwrap(),
+            CompteParDefaut::CleAjoutee(id.clone())
+        );
+        assert_eq!(svc.authenticate(nouvelle).await.unwrap().unwrap().id, id);
+        // L'ancienne reste valable jusqu'à sa révocation explicite.
+        assert_eq!(svc.authenticate(CLE_INSTALLATION).await.unwrap().unwrap().id, id);
+        assert_eq!(svc.list().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn une_cle_devinable_est_refusee_au_demarrage() {
+        let svc = service(60, 0);
+        for mauvaise in ["motdepasse", "pgw_court", "pgw_avec des espaces dans la cle ici"] {
+            assert!(
+                svc.assurer_compte_par_defaut(mauvaise).await.is_err(),
+                "{mauvaise} aurait dû être refusée"
+            );
+        }
+        assert!(svc.list().await.unwrap().is_empty());
     }
 
     fn new(name: &str) -> NewAccount {

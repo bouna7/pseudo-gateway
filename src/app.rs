@@ -223,8 +223,10 @@ pub fn router(state: AppState, cfg: &HttpConfig) -> Router {
             // La page elle-même ne contient aucun secret : un navigateur ne peut
             // pas envoyer d'en-tête sur une simple navigation. C'est le script
             // qui réclame la clé d'administration puis appelle /admin/*, lesquels
-            // restent protégés. Désactivée par défaut : son existence seule
-            // signalerait qu'une console d'administration est présente.
+            // restent protégés. Ouverte par défaut, pour qu'une installation
+            // neuve s'administre sans variable à connaître ; une instance exposée
+            // l'éteint (ENABLE_ADMIN_UI=false), son existence seule signalant
+            // qu'une console d'administration est présente.
             app = app.route(
                 "/admin/ui",
                 get(|| async { axum::response::Html(include_str!("console.html")) }),
