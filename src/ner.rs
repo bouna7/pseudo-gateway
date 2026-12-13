@@ -193,6 +193,8 @@ fn noms_en_capitales(original: &str, entities: &[PresidioEntity]) -> Vec<(String
         .iter()
         .filter(|e| e.entity_type == "PERSON")
         .filter_map(|e| char_slice(original, e.start, e.end))
+        // Avant de compter les mots : « MADAME DUPONT » n'en fait qu'un de nom.
+        .map(|v| exclusions::sans_civilite(&v).to_string())
         .filter(|v| v.split_whitespace().count() >= 2)
         // « TOTAL TTC » adouci en « Total Ttc » a tout d'un prénom suivi d'un
         // nom : même filtre que la première passe.
@@ -221,7 +223,9 @@ pub async fn enrichir(text: &str, terms: &mut Vec<crate::pseudonymize::CustomTer
             return;
         }
     };
-    for (typ, value) in to_terms(text, &entities) {
+    let mut trouves = to_terms(text, &entities);
+    trouves.extend(noms_de_famille(&trouves));
+    for (typ, value) in trouves {
         terms.push(crate::pseudonymize::CustomTerm { typ, value });
     }
 
@@ -230,7 +234,9 @@ pub async fn enrichir(text: &str, terms: &mut Vec<crate::pseudonymize::CustomTer
     };
     match analyze(&adouci).await {
         Ok(entities) => {
-            for (typ, value) in noms_en_capitales(text, &entities) {
+            let mut noms = noms_en_capitales(text, &entities);
+            noms.extend(noms_de_famille(&noms));
+            for (typ, value) in noms {
                 terms.push(crate::pseudonymize::CustomTerm { typ, value });
             }
         }
@@ -238,6 +244,56 @@ pub async fn enrichir(text: &str, terms: &mut Vec<crate::pseudonymize::CustomTer
             tracing::warn!(error = %e, "seconde passe NER (capitales) ignorée")
         }
     }
+}
+
+/// Le dernier mot de chaque nom complet détecté, à masquer aussi quand il
+/// reparaît seul.
+///
+/// # Pourquoi
+///
+/// Le modèle reconnaît « Antoine Lemoine » et rate « Succession Lemoine » trois
+/// lignes plus haut : un nom seul derrière un mot capitalisé ne lui dit rien.
+/// Le nom de famille partait donc en clair dans un courrier dont toutes les
+/// personnes étaient par ailleurs masquées (constaté le 13/12/2026, lu dans la
+/// réponse brute d'un modèle). Or ce nom, on le connaît : il vient d'être
+/// détecté dans le même texte.
+///
+/// Le terme ajouté ne supplante jamais le nom complet — la résolution des
+/// chevauchements garde le plus long — et ne se reconnaît qu'en mot entier, à
+/// la casse où il est écrit : « Petit » ne masque pas « petit ».
+///
+/// # Limites assumées
+///
+/// - Le nom repris seul reçoit son propre jeton : rien ne dit s'il désigne
+///   Antoine ou Clara Lemoine, et le texte en clair ne le disait pas non plus.
+/// - Seul le dernier mot est repris. Dans « DUPONT Marie », c'est le prénom ;
+///   le masquer là où il reparaît seul reste du bon côté de l'erreur.
+/// - La reprise vaut pour le texte en cours, pas pour une requête ultérieure
+///   où le nom figurerait seul.
+pub fn noms_de_famille(termes: &[(String, String)]) -> Vec<(String, String)> {
+    let mut noms: Vec<(String, String)> = Vec::new();
+    for (typ, value) in termes {
+        if typ != "PERSON" || value.split_whitespace().count() < 2 {
+            continue;
+        }
+        let Some(dernier) = value.split_whitespace().next_back() else {
+            continue;
+        };
+        let nom = dernier.trim_matches(|c: char| !c.is_alphanumeric());
+        let capitalise = nom.chars().next().is_some_and(char::is_uppercase);
+        // Moins de trois lettres : une particule ou une initiale, pas un nom.
+        if !capitalise || nom.chars().filter(|c| c.is_alphabetic()).count() < 3 {
+            continue;
+        }
+        if exclusions::est_faux_positif("PERSON", nom) {
+            continue;
+        }
+        let deja = |(t, v): &(String, String)| t == "PERSON" && v == nom;
+        if !termes.iter().any(deja) && !noms.iter().any(deja) {
+            noms.push(("PERSON".to_string(), nom.to_string()));
+        }
+    }
+    noms
 }
 
 /// Convertit les entités Presidio en couples (type interne, valeur réelle),
@@ -257,7 +313,12 @@ pub fn to_terms(text: &str, entities: &[PresidioEntity]) -> Vec<(String, String)
             } else {
                 e.start
             };
-            let value = char_slice(text, start, e.end)?;
+            let mut value = char_slice(text, start, e.end)?;
+            if typ == "PERSON" {
+                // « Madame Clara Lemoine » et « Clara Lemoine » doivent
+                // partager un jeton : la civilité reste en clair.
+                value = exclusions::sans_civilite(&value).to_string();
+            }
             if exclusions::est_faux_positif(typ, &value) {
                 return None;
             }
@@ -449,6 +510,78 @@ mod tests {
 
     fn org(valeur: &str) -> Vec<(String, String)> {
         vec![("ORG".to_string(), valeur.to_string())]
+    }
+
+    /// Le cas du 13/12/2026 : le courrier écrit « Madame Clara Lemoine », la
+    /// question « Clara Lemoine », et les deux doivent donner la même valeur —
+    /// donc le même jeton.
+    #[test]
+    fn une_personne_garde_le_meme_nom_avec_ou_sans_civilite() {
+        let personne = |v: &str| vec![("PERSON".to_string(), v.to_string())];
+
+        let courrier = "Votre sœur, Madame Clara Lemoine, conteste le partage.";
+        let entites = [entite_sur(courrier, "PERSON", "Madame Clara Lemoine")];
+        assert_eq!(to_terms(courrier, &entites), personne("Clara Lemoine"));
+
+        let question = "Quelle est l'adresse e-mail de Clara Lemoine ?";
+        let entites = [entite_sur(question, "PERSON", "Clara Lemoine")];
+        assert_eq!(to_terms(question, &entites), personne("Clara Lemoine"));
+
+        // Le titre reste en clair, le nom seul est jetonné.
+        let dossier = "Médecin traitant : Docteur Sophie Bernard.";
+        let entites = [entite_sur(dossier, "PERSON", "Docteur Sophie Bernard")];
+        assert_eq!(to_terms(dossier, &entites), personne("Sophie Bernard"));
+
+        // Un titre que le modèle a pris seul pour une personne est écarté.
+        let seul = "Cher Maître, je vous écris.";
+        assert!(to_terms(seul, &[entite_sur(seul, "PERSON", "Maître")]).is_empty());
+
+        // Seules les personnes sont concernées : une enseigne garde son nom.
+        let enseigne = "Livré par Monsieur Bricolage hier.";
+        let entites = [entite_sur(enseigne, "ORGANIZATION", "Monsieur Bricolage")];
+        assert_eq!(
+            to_terms(enseigne, &entites),
+            vec![("ORG".to_string(), "Monsieur Bricolage".to_string())]
+        );
+    }
+
+    #[test]
+    fn le_nom_de_famille_est_repris_de_chaque_nom_complet() {
+        let terme = |typ: &str, v: &str| (typ.to_string(), v.to_string());
+        let termes = vec![
+            terme("PERSON", "Antoine Lemoine"),
+            terme("PERSON", "Clara Lemoine"),
+            terme("PERSON", "Jean de La Fontaine"),
+            terme("PERSON", "MAMADOU SOUMARE"),
+            // Rien à reprendre : un seul mot, une particule, une organisation.
+            terme("PERSON", "Karim"),
+            terme("PERSON", "Marie-Claire Du"),
+            terme("ORG", "Vauclair & Associés"),
+        ];
+        assert_eq!(
+            noms_de_famille(&termes),
+            vec![
+                terme("PERSON", "Lemoine"),
+                terme("PERSON", "Fontaine"),
+                terme("PERSON", "SOUMARE"),
+            ]
+        );
+
+        // Un nom déjà détecté seul n'est pas ajouté une seconde fois.
+        let termes = vec![terme("PERSON", "Clara Lemoine"), terme("PERSON", "Lemoine")];
+        assert!(noms_de_famille(&termes).is_empty());
+    }
+
+    /// Seconde passe : une civilité en capitales ne compte pas comme un mot du
+    /// nom, sinon « MADAME DUPONT » passerait le seuil des deux mots.
+    #[test]
+    fn la_civilite_en_capitales_ne_compte_pas_dans_le_nom() {
+        let original = "MADAME CLARA LEMOINE";
+        assert_eq!(
+            noms_en_capitales(original, &[entite("PERSON", 0, 20)]),
+            vec![("PERSON".to_string(), "CLARA LEMOINE".to_string())]
+        );
+        assert!(noms_en_capitales("MADAME DUPONT", &[entite("PERSON", 0, 13)]).is_empty());
     }
 
     /// Le cas du 07/12/2026 : « Brightwood [ORG_20]. » dans l'aperçu.

@@ -472,7 +472,7 @@ configuration dans l'environnement ou dans un fichier `.env` du dossier courant
 Par défaut, la documentation n'est pas publiée et la racine `/` ne répond rien :
 ajoutez `ENABLE_DOCS=true` au `.env` pour ouvrir `/docs` (`/` y redirige alors).
 Sans Redis ni Presidio, le service démarre quand même : coffre en mémoire et
-détection par regex seule (e-mail, téléphone, IBAN, carte), sans les noms.
+détection par regex seule (e-mail, téléphone, IBAN, carte, numéro de sécurité sociale), sans les noms.
 
 > Le dépôt et les paquets GHCR doivent être **publics** pour que ces URL
 > fonctionnent sans authentification (GitHub → Packages → *Change visibility*).

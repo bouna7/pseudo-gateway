@@ -72,9 +72,9 @@ pub fn index_form(typ: &str, value: &str) -> String {
     match typ {
         // Un numéro ne change pas de nature selon sa ponctuation : « 06 11 81
         // 18 14 », « 06.11.81.18.14 » et « 0611811814 » sont le même téléphone.
-        // Idem pour un IBAN ou un numéro de carte, qui s'écrivent groupés ou
-        // d'un bloc selon la source.
-        "PHONE" | "IBAN" | "CARD" => value
+        // Idem pour un IBAN, un numéro de carte ou un numéro de sécurité
+        // sociale, qui s'écrivent groupés ou d'un bloc selon la source.
+        "PHONE" | "IBAN" | "CARD" | "NIR" => value
             .chars()
             .filter(char::is_ascii_alphanumeric)
             .map(|c| c.to_ascii_lowercase())

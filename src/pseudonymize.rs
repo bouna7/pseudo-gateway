@@ -31,12 +31,35 @@ pub struct CustomTerm {
 
 /// Détecteurs pour les données à format strict. L'ordre compte : on traite
 /// EMAIL/IBAN/CARD avant PHONE pour éviter les faux positifs sur des suites de chiffres.
+///
+/// **E-mail : le domaine ne peut pas finir par un point.** Il s'écrit en
+/// labels séparés par des points, `(?:\.[\w-]+)+`, et non d'une classe qui
+/// accepte le point n'importe où. Avec l'ancienne forme, une adresse en fin de
+/// phrase emportait le point final dans sa valeur : « …@exemple.fr. » et
+/// « …@exemple.fr » recevaient deux jetons, et un modèle interrogé sur la
+/// personne répondait qu'elle avait deux adresses (constaté le 13/12/2026).
+///
+/// **Téléphone : `+33` peut être suivi d'un espace ou d'un point.** C'est
+/// l'écriture courante, « +33 6 12 34 56 78 » ; sans cette tolérance le numéro
+/// n'était pas détecté du tout et partait en clair.
+///
+/// **NIR (numéro de sécurité sociale français).** Sexe, année, mois, département
+/// (ou `2A`/`2B`), commune, ordre, puis la clé facultative : treize ou quinze
+/// chiffres, groupés ou d'un bloc. Aucun détecteur ne le couvrait, et c'est un
+/// modèle de langage qui l'a fait remarquer en le lisant en clair dans un
+/// dossier par ailleurs masqué (13/12/2026). Le mois refuse `00` et `13` à
+/// `19`, ce qui écarte l'essentiel des suites de chiffres quelconques.
 static PATTERNS: Lazy<Vec<(&'static str, Regex)>> = Lazy::new(|| {
     vec![
-        ("EMAIL", Regex::new(r"[\w.+-]+@[\w-]+\.[\w.-]+").unwrap()),
+        (
+            "NIR",
+            Regex::new(r"\b[12] ?\d{2} ?(?:0[1-9]|1[0-2]|[2-9]\d) ?(?:\d{2}|2[AB]) ?\d{3} ?\d{3}(?: ?\d{2})?\b")
+                .unwrap(),
+        ),
+        ("EMAIL", Regex::new(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+").unwrap()),
         ("IBAN", Regex::new(r"\b[A-Z]{2}\d{2}(?: ?[A-Z0-9]{2,4}){2,7}\b").unwrap()),
         ("CARD", Regex::new(r"\b\d{4}[ -]?\d{4}[ -]?\d{4}[ -]?\d{4}\b").unwrap()),
-        ("PHONE", Regex::new(r"(?:\+33|0)[1-9](?:[ .]?\d{2}){4}").unwrap()),
+        ("PHONE", Regex::new(r"(?:\+33[ .]?|0)[1-9](?:[ .]?\d{2}){4}").unwrap()),
     ]
 });
 
@@ -597,6 +620,109 @@ mod tests {
         let (b, _) = v.pseudonymize("t1", "tel 06 11 81 18 14", &[]).await.unwrap();
         assert!(a.contains("[PHONE_1]"), "{a}");
         assert!(b.contains("[PHONE_1]"), "{b}");
+    }
+
+    /// Le cas du 13/12/2026 : la même adresse en fin de phrase et en milieu de
+    /// phrase. Le point final appartient à la phrase, pas à l'adresse — il doit
+    /// rester dans le texte, et les deux écritures partager un jeton.
+    #[tokio::test]
+    async fn le_point_final_ne_fait_pas_partie_de_l_adresse() {
+        let v = vault();
+        let (fin, _) = v
+            .pseudonymize("t1", "Contactez-la sur marie.dupont@exemple.fr. Merci.", &[])
+            .await
+            .unwrap();
+        let (milieu, _) = v
+            .pseudonymize("t1", "L'adresse marie.dupont@exemple.fr ne répond plus.", &[])
+            .await
+            .unwrap();
+        assert_eq!(fin, "Contactez-la sur [EMAIL_1]. Merci.");
+        assert_eq!(milieu, "L'adresse [EMAIL_1] ne répond plus.");
+
+        // Un sous-domaine reste entier, une virgule ou une parenthèse ne gênent pas.
+        let (autre, _) = v
+            .pseudonymize("t1", "(paul@sous.domaine.exemple.fr), puis a@b.co.uk.", &[])
+            .await
+            .unwrap();
+        assert_eq!(autre, "([EMAIL_2]), puis [EMAIL_3].");
+        assert_eq!(
+            v.depseudonymize("t1", &autre).await.unwrap(),
+            "(paul@sous.domaine.exemple.fr), puis a@b.co.uk."
+        );
+    }
+
+    /// « +33 6 12 34 56 78 » partait en clair : la regex voulait un chiffre
+    /// collé au « +33 ». Toutes les écritures courantes sont détectées.
+    #[tokio::test]
+    async fn un_telephone_international_est_detecte_avec_ses_espaces() {
+        let v = vault();
+        for ecrit in [
+            "+33 6 12 34 56 78",
+            "+33612345678",
+            "+33.6.12.34.56.78",
+            "06 12 34 56 78",
+            "0612345678",
+        ] {
+            let (masque, _) = v.pseudonymize("t1", &format!("tel {ecrit} merci"), &[]).await.unwrap();
+            assert!(
+                masque.starts_with("tel [PHONE_") && masque.ends_with("] merci"),
+                "« {ecrit} » → {masque}"
+            );
+        }
+    }
+
+    /// Le numéro de sécurité sociale, sous ses écritures courantes, et le même
+    /// jeton quelle que soit la façon de le grouper.
+    #[tokio::test]
+    async fn un_numero_de_securite_sociale_est_masque() {
+        let v = vault();
+        for ecrit in [
+            "2 88 06 44 109 082 31",
+            "288064410908231",
+            "2 88 06 44 109 082",
+            "1 75 11 2A 388 210 54",
+        ] {
+            let (masque, _) = v.pseudonymize("t1", &format!("NIR : {ecrit}."), &[]).await.unwrap();
+            assert!(
+                masque.starts_with("NIR : [NIR_") && masque.ends_with("]."),
+                "« {ecrit} » → {masque}"
+            );
+        }
+        let (a, _) = v.pseudonymize("t2", "n° 2 88 06 44 109 082 31", &[]).await.unwrap();
+        let (b, _) = v.pseudonymize("t2", "n° 288064410908231", &[]).await.unwrap();
+        assert_eq!(a, "n° [NIR_1]");
+        assert_eq!(b, "n° [NIR_1]");
+
+        // Ni un téléphone, ni une carte, ni un montant ne deviennent un NIR.
+        let (autres, _) = v
+            .pseudonymize("t3", "tel 06 12 34 56 78, carte 4539 1488 0343 6467, 1 250,00 €", &[])
+            .await
+            .unwrap();
+        assert!(!autres.contains("NIR_"), "{autres}");
+    }
+
+    /// Le cas du 13/12/2026 : « Succession Lemoine » partait en clair dans un
+    /// courrier où « Antoine Lemoine » était masqué deux lignes plus bas.
+    #[tokio::test]
+    async fn un_nom_de_famille_repris_seul_est_masque() {
+        let v = vault();
+        let texte = "Dossier — Succession Lemoine\nMaître Hélène Vauclair à Monsieur Antoine Lemoine.";
+        let mut termes = termes_du_ner(
+            texte,
+            &[("PERSON", "Hélène Vauclair"), ("PERSON", "Antoine Lemoine")],
+        );
+        let noms: Vec<(String, String)> =
+            termes.iter().map(|t| (t.typ.clone(), t.value.clone())).collect();
+        for (typ, value) in crate::ner::noms_de_famille(&noms) {
+            termes.push(CustomTerm { typ, value });
+        }
+
+        let (masque, _) = v.pseudonymize("t1", texte, &termes).await.unwrap();
+        assert_eq!(
+            masque,
+            "Dossier — Succession [PERSON_1]\nMaître [PERSON_2] à Monsieur [PERSON_3]."
+        );
+        assert_eq!(v.depseudonymize("t1", &masque).await.unwrap(), texte);
     }
 
     /// Le rattrapage relie les jetons d'avant la normalisation.

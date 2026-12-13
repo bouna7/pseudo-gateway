@@ -155,6 +155,18 @@ const ETATS: &[&str] = &[
     "ON", "QC", "BC", "AB", "MB", "SK", "NS", "NB", "NL", "PE", "YT", "NT", "NU",
 ];
 
+/// Civilités et titres qui précèdent un nom, en forme canonique, point final
+/// retiré (« Mme. », « Dr. »).
+///
+/// Le modèle les rattache au nom une fois sur deux : dans un même courrier,
+/// « Madame Clara Lemoine » sortait d'un bloc en `PERSON` quand « Maître » et
+/// « Monsieur » restaient hors de l'entité (constaté le 13/12/2026). Voir
+/// [`sans_civilite`].
+const CIVILITES: &[&str] = &[
+    "madame", "monsieur", "mademoiselle", "mme", "mlle", "mr", "mrs", "ms", "miss", "maitre",
+    "me", "docteur", "dr", "professeur", "pr", "prof", "sir", "madam",
+];
+
 fn ensemble(listes: &[&[&'static str]]) -> HashSet<&'static str> {
     listes.iter().flat_map(|l| l.iter().copied()).collect()
 }
@@ -167,6 +179,7 @@ static FACTURE_OU_NOM: Lazy<HashSet<&'static str>> =
 static RAISON_SOCIALE: Lazy<HashSet<&'static str>> =
     Lazy::new(|| ensemble(&[FORMES_JURIDIQUES, MOTS_DE_RAISON_SOCIALE]));
 static CODES: Lazy<HashSet<&'static str>> = Lazy::new(|| ensemble(&[DEVISES_ISO, ETATS]));
+static TITRES: Lazy<HashSet<&'static str>> = Lazy::new(|| ensemble(&[CIVILITES]));
 
 /// Dit si un mot, pris seul, ne peut pas être une donnée à masquer.
 fn mot_ecarte(typ: &str, mot: &str) -> bool {
@@ -178,6 +191,8 @@ fn mot_ecarte(typ: &str, mot: &str) -> bool {
     let canonique = canonique.as_str();
     OUTILS.contains(canonique)
         || FACTURE.contains(canonique)
+        // « Docteur » ou « Maître » rendu seul en PERSON ne nomme personne.
+        || (typ == "PERSON" && TITRES.contains(canonique))
         || (typ != "PERSON"
             && (FACTURE_OU_NOM.contains(canonique) || RAISON_SOCIALE.contains(canonique)))
 }
@@ -208,6 +223,49 @@ pub fn est_un_suffixe_de_societe(value: &str) -> bool {
     vus > 0
 }
 
+/// Dit si un mot est une civilité ou un titre. « M. » n'est reconnu qu'avec son
+/// point : un « M » isolé est une initiale, pas « Monsieur ».
+fn est_une_civilite(mot: &str) -> bool {
+    let sans_point = mot.trim_end_matches('.');
+    if sans_point.eq_ignore_ascii_case("m") {
+        return mot.ends_with('.');
+    }
+    TITRES.contains(normalize::base(sans_point).as_str())
+}
+
+/// Retire la ou les civilités en tête d'un nom de personne : « Madame Clara
+/// Lemoine » rend « Clara Lemoine », « Dr. Sophie Bernard » rend « Sophie
+/// Bernard ». Le retrait s'arrête au premier mot qui n'est pas un titre :
+/// « Monsieur le Docteur Bernard » rend « le Docteur Bernard ».
+///
+/// # Pourquoi
+///
+/// Deux valeurs ne partagent un jeton que si elles s'écrivent pareil. Tant que
+/// la civilité restait dans la valeur, « Madame Clara Lemoine » (le courrier)
+/// et « Clara Lemoine » (la question de l'utilisateur) recevaient deux jetons
+/// différents : la question portait `[PERSON_15]`, le document `[PERSON_8]`, et
+/// le modèle répondait, à raison, que la personne demandée n'apparaissait nulle
+/// part. Constaté le 13/12/2026 avec trois fournisseurs sur le même corpus.
+///
+/// La civilité n'est pas une donnée personnelle : elle reste en clair, et le
+/// modèle y gagne de lire « Madame [PERSON_3] » plutôt qu'un jeton nu.
+///
+/// Une valeur faite uniquement de civilités est rendue telle quelle : c'est
+/// [`est_faux_positif`] qui l'écarte.
+pub fn sans_civilite(value: &str) -> &str {
+    let mut reste = value.trim_start();
+    loop {
+        let Some((premier, suite)) = reste.split_once(char::is_whitespace) else {
+            return reste;
+        };
+        let suite = suite.trim_start();
+        if suite.is_empty() || !est_une_civilite(premier) {
+            return reste;
+        }
+        reste = suite;
+    }
+}
+
 /// Dit si une entité rendue par le NER est un faux positif connu, à ne pas
 /// jetonner.
 ///
@@ -230,6 +288,50 @@ pub fn est_faux_positif(typ: &str, value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Le cas du 13/12/2026 : la même personne sous deux jetons, selon que le
+    /// document écrivait sa civilité ou non.
+    #[test]
+    fn la_civilite_ne_fait_pas_partie_du_nom() {
+        for (ecrit, attendu) in [
+            ("Madame Clara Lemoine", "Clara Lemoine"),
+            ("Docteur Sophie Bernard", "Sophie Bernard"),
+            ("Madame Lemoine", "Lemoine"),
+            ("Mme. Dupont", "Dupont"),
+            ("M. Antoine Lemoine", "Antoine Lemoine"),
+            ("Dr. Sophie Bernard", "Sophie Bernard"),
+            ("Maître Hélène Vauclair", "Hélène Vauclair"),
+            ("MADAME CLARA LEMOINE", "CLARA LEMOINE"),
+            ("Monsieur le Docteur Bernard", "le Docteur Bernard"),
+            ("Mr and Mrs Smith", "and Mrs Smith"),
+            // Rien à retirer : la valeur est rendue intacte.
+            ("Clara Lemoine", "Clara Lemoine"),
+            ("Marie Dupont", "Marie Dupont"),
+        ] {
+            assert_eq!(sans_civilite(ecrit), attendu, "« {ecrit} »");
+        }
+    }
+
+    /// « M » sans point est une initiale : « M Pokora » garde la sienne.
+    #[test]
+    fn une_initiale_n_est_pas_une_civilite() {
+        assert_eq!(sans_civilite("M Pokora"), "M Pokora");
+        assert_eq!(sans_civilite("M. Pokora"), "Pokora");
+    }
+
+    /// Un titre rendu seul ne nomme personne, et ne doit pas non plus être
+    /// vidé par le retrait : il reste entier, puis il est écarté.
+    #[test]
+    fn un_titre_seul_n_est_pas_une_personne() {
+        for titre in ["Madame", "Docteur", "Maître", "Dr.", "Monsieur"] {
+            assert_eq!(sans_civilite(titre), titre);
+            assert!(est_faux_positif("PERSON", titre), "« {titre} »");
+        }
+        // Mais « Maître » reste masquable ailleurs que sur une personne :
+        // seul le type PERSON est concerné.
+        assert!(!est_faux_positif("ORG", "Maître Coq"));
+        assert!(!est_faux_positif("PERSON", "Docteur Bernard"));
+    }
 
     /// Les trois faux positifs relevés sur une facture anglaise le 07/12/2026,
     /// sous le type que le modèle leur avait donné.
