@@ -64,6 +64,38 @@ pub(crate) fn base(value: &str) -> String {
     out
 }
 
+/// Longueur maximale d'un type de jeton fourni par l'appelant.
+const TYPE_MAX: usize = 32;
+
+/// Le type d'un terme fourni par l'appelant, ramené à la seule forme qu'un
+/// jeton sait porter : des majuscules ASCII.
+///
+/// # Pourquoi
+///
+/// Un jeton s'écrit `[TYPE_N]` et ne se relit que si `TYPE` est fait de
+/// majuscules. Le type d'un `custom_terms` était pourtant recopié tel quel :
+/// `projet`, `CODE_CLIENT` ou `Numéro dossier` donnaient `[projet_1]`,
+/// `[CODE_CLIENT_1]`, `[Numéro dossier_1]` — des jetons que la restitution ne
+/// reconnaît pas. La valeur était masquée, puis perdue : la réponse rendue à
+/// l'utilisateur gardait le jeton, sans que `unresolved` ne signale rien
+/// (constaté le 17/12/2026). Or ce sont exactement les types qu'on écrit
+/// quand on ajoute ses propres données à masquer.
+///
+/// `projet` devient `PROJET`, `CODE_CLIENT` devient `CODECLIENT`,
+/// `Numéro dossier` devient `NUMERODOSSIER`. Rend `None` s'il ne reste aucune
+/// lettre : c'est à l'appelant de nommer ce qu'il masque.
+pub fn type_de_jeton(brut: &str) -> Option<String> {
+    let typ: String = brut
+        .chars()
+        .flat_map(char::to_lowercase)
+        .map(fold)
+        .filter(char::is_ascii_alphabetic)
+        .map(|c| c.to_ascii_uppercase())
+        .take(TYPE_MAX)
+        .collect();
+    (!typ.is_empty()).then_some(typ)
+}
+
 /// Forme sous laquelle une valeur est indexée, selon son type.
 ///
 /// Deux valeurs partagent un jeton si et seulement si elles partagent cette
@@ -106,6 +138,19 @@ pub fn index_form(typ: &str, value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn le_type_d_un_terme_fourni_devient_un_type_de_jeton_relisible() {
+        assert_eq!(type_de_jeton("PERSON").as_deref(), Some("PERSON"));
+        assert_eq!(type_de_jeton("projet").as_deref(), Some("PROJET"));
+        assert_eq!(type_de_jeton("CODE_CLIENT").as_deref(), Some("CODECLIENT"));
+        assert_eq!(type_de_jeton(" Numéro dossier ").as_deref(), Some("NUMERODOSSIER"));
+        assert_eq!(type_de_jeton("A]B").as_deref(), Some("AB"));
+        // Rien à nommer : refusé, plutôt qu'un jeton « [_1] ».
+        assert_eq!(type_de_jeton(""), None);
+        assert_eq!(type_de_jeton("_ 42 -"), None);
+        assert_eq!(type_de_jeton(&"x".repeat(200)).map(|t| t.len()), Some(32));
+    }
 
     #[test]
     fn un_nom_se_reconnait_quels_que_soient_la_casse_et_l_ordre() {

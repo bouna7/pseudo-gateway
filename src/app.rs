@@ -395,6 +395,62 @@ mod tests {
         )
     }
 
+    /// Ajouter ses propres données à masquer : quel que soit le nom qu'on leur
+    /// donne, ce qui est masqué doit pouvoir être restitué.
+    #[tokio::test]
+    async fn un_terme_ajoute_par_l_appelant_fait_l_aller_retour_quel_que_soit_son_type() {
+        let app = app(state(0));
+        let cle = Some(("x-api-key", "interne"));
+        let texte = "Dossier Atlas42 suivi pour le client Brightwood.";
+
+        let (s, p) = call(
+            &app,
+            "POST",
+            "/v1/pseudonymize",
+            cle,
+            json!({
+                "text": texte,
+                "tenant_id": "termes",
+                "custom_terms": [
+                    {"type": "code_client", "value": "Atlas42"},
+                    {"type": "Société cliente", "value": "Brightwood"},
+                    // Champ de formulaire laissé vide : ignoré, pas une erreur.
+                    {"type": "PERSON", "value": "   "}
+                ]
+            }),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(
+            p["text"],
+            "Dossier [CODECLIENT_1] suivi pour le client [SOCIETECLIENTE_1]."
+        );
+
+        let (s, r) = call(
+            &app,
+            "POST",
+            "/v1/depseudonymize",
+            cle,
+            json!({"text": p["text"], "tenant_id": "termes"}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(r["text"], texte);
+        assert_eq!(r["unresolved"], json!([]));
+
+        // Un type sans aucune lettre ne nomme rien : refusé, avec la raison.
+        let (s, e) = call(
+            &app,
+            "POST",
+            "/v1/pseudonymize",
+            cle,
+            json!({"text": texte, "custom_terms": [{"type": "_42", "value": "Atlas42"}]}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        assert!(e["message"].as_str().unwrap().contains("custom_terms"));
+    }
+
     /// La clé que `gen-keys` écrit dans `.env` porte le préfixe des clés de
     /// compte. Elle doit rester la clé interne : comparée avant toute recherche
     /// de compte, elle ouvre l'API sans qu'aucun compte n'existe.

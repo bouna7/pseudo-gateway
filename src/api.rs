@@ -6,6 +6,7 @@ use crate::auth::{client_ip, Principal};
 use crate::error::AppError;
 use crate::extract::ApiJson;
 use crate::ner;
+use crate::normalize;
 use crate::pseudonymize::{self, CustomTerm};
 use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -18,12 +19,42 @@ use utoipa::{Modify, OpenApi, ToSchema};
 
 #[derive(Deserialize, ToSchema)]
 pub struct CustomTermDto {
-    /// Type du jeton produit (ex. PERSON, ORG).
+    /// Type du jeton produit (ex. PERSON, ORG, PROJET). Libre : il est ramené à
+    /// des majuscules sans accents ni séparateurs (`code client` → `CODECLIENT`).
     #[serde(rename = "type")]
     #[schema(example = "PERSON")]
     pub typ: String,
     #[schema(example = "Marie Dupont")]
     pub value: String,
+}
+
+/// Les `custom_terms` de la requête, prêts à être jetonnés.
+///
+/// Le type est ramené à des majuscules (voir [`normalize::type_de_jeton`]) :
+/// recopié tel quel, un type comme `projet` ou `CODE_CLIENT` produisait un
+/// jeton que la restitution ne savait plus relire. Une valeur vide est
+/// ignorée — un champ de formulaire laissé blanc ne doit pas faire échouer la
+/// requête, et une valeur faite d'un espace masquerait tous les espaces du texte.
+fn termes_fournis(fournis: Vec<CustomTermDto>) -> Result<Vec<CustomTerm>, AppError> {
+    let mut termes = Vec::with_capacity(fournis.len());
+    for c in fournis {
+        let value = c.value.trim();
+        if value.is_empty() {
+            continue;
+        }
+        let typ = normalize::type_de_jeton(&c.typ).ok_or_else(|| {
+            AppError::BadRequest(format!(
+                "custom_terms : le type « {} » ne contient aucune lettre. Nommez ce que \
+                 vous masquez, par exemple PERSON, ORG ou PROJET.",
+                c.typ
+            ))
+        })?;
+        termes.push(CustomTerm {
+            typ,
+            value: value.to_string(),
+        });
+    }
+    Ok(termes)
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -152,14 +183,7 @@ pub async fn pseudonymize(
     let tenant = principal.tenant(req.tenant_id.as_deref())?;
 
     // 1) Termes fournis manuellement par l'appelant.
-    let mut terms: Vec<CustomTerm> = req
-        .custom_terms
-        .into_iter()
-        .map(|c| CustomTerm {
-            typ: c.typ,
-            value: c.value,
-        })
-        .collect();
+    let mut terms = termes_fournis(req.custom_terms)?;
 
     // 2) Détection automatique (NER) via Presidio, best effort.
     ner::enrichir(&req.text, &mut terms).await;

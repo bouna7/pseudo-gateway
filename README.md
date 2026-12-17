@@ -194,12 +194,33 @@ Ce qu'il faut savoir avant de s'en servir :
 
 Deux niveaux de détection :
 
-1. **Regex** (intégré) : EMAIL, IBAN, CARD (carte 16 chiffres), PHONE (format FR),
-   ADDRESS (adresse postale française).
+1. **Regex** (intégré) : EMAIL, IBAN, CARD (carte 16 chiffres), PHONE (format FR,
+   national ou `+33`), NIR (numéro de sécurité sociale), ADDRESS (adresse postale
+   française). Ce niveau fonctionne toujours, même avec le binaire seul.
 2. **NER Presidio** (optionnel) : PERSON, ORG, LOCATION… détectés automatiquement
    si le service Presidio tourne (voir `integrations/ner/`). Lancez-le avec
    `docker compose up -d`. Si Presidio est indisponible, la passerelle continue
-   sans erreur (regex + `custom_terms` seulement).
+   sans erreur (regex + `custom_terms` seulement) : **les noms de personnes et
+   de sociétés partent alors en clair**, sauf ceux que l'appelant fournit.
+3. **Vos propres termes** (`custom_terms`) : tout ce que vous voulez masquer en
+   plus — un nom de projet, un code client, un nom que la détection aurait pu
+   manquer. Chaque terme a un `type`, que vous choisissez librement et qui
+   devient le nom du jeton, et une `value`, masquée partout où elle apparaît en
+   mot entier :
+
+   ```json
+   {
+     "text": "Le Projet Atlas est suivi par Marie Dupont.",
+     "custom_terms": [
+       {"type": "PROJET", "value": "Projet Atlas"},
+       {"type": "PERSON", "value": "Marie Dupont"}
+     ]
+   }
+   ```
+
+   donne `Le [PROJET_1] est suivi par [PERSON_1].` Le type est ramené à des
+   majuscules sans accents ni séparateurs (`code client` devient `CODECLIENT`),
+   seule forme qu'un jeton sait porter.
 
 Le détecteur d'adresses (`src/adresse.rs`) existe parce que le NER étiquette la
 voie mais **jamais le numéro** qui la précède : un nombre seul n'est pas une
