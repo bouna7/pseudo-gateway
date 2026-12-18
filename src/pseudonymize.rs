@@ -63,6 +63,16 @@ static PATTERNS: Lazy<Vec<(&'static str, Regex)>> = Lazy::new(|| {
     ]
 });
 
+/// Plages d'octets des données à format strict (NIR, e-mail, IBAN, carte,
+/// téléphone) : celles que les regex masquent quoi que dise le NER. Voir
+/// `ner::effacer_formats_stricts`, qui les retire du texte lu par le modèle.
+pub fn plages_strictes(text: &str) -> Vec<(usize, usize)> {
+    PATTERNS
+        .iter()
+        .flat_map(|(_, rx)| rx.find_iter(text).map(|m| (m.start(), m.end())))
+        .collect()
+}
+
 /// Reconnaît un jeton `[TYPE_N]` lors du dé-jetonnage.
 static TOKEN_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"\[([A-Z]+_\d+)\]").unwrap());
 

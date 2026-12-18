@@ -167,6 +167,28 @@ const CIVILITES: &[&str] = &[
     "me", "docteur", "dr", "professeur", "pr", "prof", "sir", "madam",
 ];
 
+/// Expressions figées dont le second mot, capitalisé, est pris pour un nom :
+/// (mot qui précède, mot écarté), en forme canonique.
+///
+/// « Vitale » est aussi un nom de famille : il n'est écarté que derrière
+/// « carte ». Mesuré le 18/12/2026 : « Voici sa carte Vitale. » rendait
+/// « Vitale » en `PERSON` à 0.85, et la réponse du modèle parlait de « carte
+/// [PERSON_8] ». « Marco Vitale », lui, reste masqué.
+const EXPRESSIONS_FIGEES: &[(&str, &str)] = &[("carte", "vitale")];
+
+/// Dit si `value`, un seul mot, forme avec le mot qui le précède dans le texte
+/// une expression figée qui ne nomme personne (« carte Vitale »).
+pub fn est_dans_une_expression_figee(precedent: Option<&str>, value: &str) -> bool {
+    let Some(precedent) = precedent else {
+        return false;
+    };
+    let precedent = normalize::base(precedent);
+    let mot = normalize::base(value.trim_matches(|c: char| !c.is_alphanumeric()));
+    EXPRESSIONS_FIGEES
+        .iter()
+        .any(|(avant, ecarte)| *avant == precedent && *ecarte == mot)
+}
+
 fn ensemble(listes: &[&[&'static str]]) -> HashSet<&'static str> {
     listes.iter().flat_map(|l| l.iter().copied()).collect()
 }

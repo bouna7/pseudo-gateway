@@ -203,6 +203,95 @@ fn noms_en_capitales(original: &str, entities: &[PresidioEntity]) -> Vec<(String
         .collect()
 }
 
+/// Le texte tel que le modèle doit le lire : chaque donnée à format strict
+/// (NIR, e-mail, IBAN, carte, téléphone) remplacée par autant d'espaces.
+/// Renvoie aussi, caractère par caractère, ce qui a été effacé. `None` quand
+/// il n'y a rien à effacer.
+///
+/// # Pourquoi
+///
+/// Une suite de chiffres collée à un nom trompe le modèle. Mesuré le
+/// 18/12/2026 : « Julie Robert 2 79 11 69 384 027 » ne rend que « Julie » en
+/// LOCATION, alors que « Julie Robert » suivi d'espaces sort en `PERSON` à
+/// 0.85. Dans un dossier qui écrit le NIR juste après le nom, le numéro était
+/// masqué et la personne partait en clair.
+///
+/// Ces données sont masquées par les regex quoi que dise le NER — le format
+/// strict prime dans la résolution des chevauchements —, le modèle n'a donc
+/// rien à y lire. Les espaces préservent le nombre de CARACTÈRES : les offsets
+/// rendus désignent les mêmes caractères dans le texte d'origine (même
+/// invariant que [`adoucir_majuscules`]).
+///
+/// Les adresses ne sont pas effacées : la ville qui suit la voie est une
+/// entité que seul le NER trouve.
+fn effacer_formats_stricts(text: &str) -> Option<(String, Vec<bool>)> {
+    let plages = crate::pseudonymize::plages_strictes(text);
+    if plages.is_empty() {
+        return None;
+    }
+    let mut efface = Vec::new();
+    let lu = text
+        .char_indices()
+        .map(|(i, c)| {
+            let dedans = plages.iter().any(|(d, f)| *d <= i && i < *f);
+            efface.push(dedans);
+            if dedans {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    Some((lu, efface))
+}
+
+/// Découpe chaque entité autour des caractères effacés, et retire les espaces
+/// de bord de chaque morceau.
+///
+/// Garde-fou plus que cas mesuré : si le modèle rendait d'un seul tenant
+/// « Julie Robert ⟨NIR effacé⟩ Paul », la valeur lue dans le texte d'origine
+/// contiendrait le numéro, chevaucherait le NIR — prioritaire — et serait
+/// écartée en entier : les deux noms partiraient en clair. Découpée, elle
+/// donne « Julie Robert » et « Paul ».
+fn rogner(
+    text: &str,
+    entities: Vec<PresidioEntity>,
+    efface: Option<&[bool]>,
+) -> Vec<PresidioEntity> {
+    let Some(efface) = efface else {
+        return entities;
+    };
+    let chars: Vec<char> = text.chars().collect();
+    let garde = |i: usize| i < chars.len() && !efface[i];
+    let mut sortie = Vec::new();
+    for e in entities {
+        let fin = e.end.min(chars.len());
+        let mut i = e.start;
+        while i < fin {
+            while i < fin && (!garde(i) || chars[i].is_whitespace()) {
+                i += 1;
+            }
+            let debut = i;
+            while i < fin && garde(i) {
+                i += 1;
+            }
+            let mut bout = i;
+            while bout > debut && chars[bout - 1].is_whitespace() {
+                bout -= 1;
+            }
+            if bout > debut {
+                sortie.push(PresidioEntity {
+                    entity_type: e.entity_type.clone(),
+                    start: debut,
+                    end: bout,
+                    score: e.score,
+                });
+            }
+        }
+    }
+    sortie
+}
+
 /// Ajoute à `terms` ce que la détection automatique trouve dans `text`.
 ///
 /// **Best effort assumé** : si Presidio est absent ou en panne, on continue avec
@@ -216,8 +305,14 @@ fn noms_en_capitales(original: &str, entities: &[PresidioEntity]) -> Vec<(String
 /// (cf. [`adoucir_majuscules`]). Les valeurs trouvées deux fois ne posent pas de
 /// problème : la résolution de chevauchement du coffre écarte les doublons.
 pub async fn enrichir(text: &str, terms: &mut Vec<crate::pseudonymize::CustomTerm>) {
-    let entities = match analyze(text).await {
-        Ok(e) => e,
+    // Le modèle lit le texte privé de ses données à format strict ; les
+    // valeurs, elles, sont toujours extraites du texte d'origine.
+    let effacement = effacer_formats_stricts(text);
+    let lu = effacement.as_ref().map_or(text, |(t, _)| t.as_str());
+    let efface = effacement.as_ref().map(|(_, e)| e.as_slice());
+
+    let entities = match analyze(lu).await {
+        Ok(e) => rogner(text, e, efface),
         Err(e) => {
             tracing::warn!(error = %e, "NER (Presidio) indisponible — repli regex + termes manuels");
             return;
@@ -229,11 +324,12 @@ pub async fn enrichir(text: &str, terms: &mut Vec<crate::pseudonymize::CustomTer
         terms.push(crate::pseudonymize::CustomTerm { typ, value });
     }
 
-    let Some(adouci) = adoucir_majuscules(text) else {
+    let Some(adouci) = adoucir_majuscules(lu) else {
         return;
     };
     match analyze(&adouci).await {
         Ok(entities) => {
+            let entities = rogner(text, entities, efface);
             let mut noms = noms_en_capitales(text, &entities);
             noms.extend(noms_de_famille(&noms));
             for (typ, value) in noms {
@@ -320,6 +416,13 @@ pub fn to_terms(text: &str, entities: &[PresidioEntity]) -> Vec<(String, String)
                 value = exclusions::sans_civilite(&value).to_string();
             }
             if exclusions::est_faux_positif(typ, &value) {
+                return None;
+            }
+            // « carte Vitale » : le mot n'est écarté que dans l'expression.
+            let chars: Vec<char> = text.chars().collect();
+            let precedent = mot_precedent(&chars, start.min(chars.len()))
+                .map(|d| chars[d..start - 1].iter().collect::<String>());
+            if exclusions::est_dans_une_expression_figee(precedent.as_deref(), &value) {
                 return None;
             }
             Some((typ.to_string(), value))
@@ -705,6 +808,75 @@ mod tests {
             noms_en_capitales("MAMADOU SOUMARE", &[entite("PERSON", 0, 15)]),
             vec![("PERSON".to_string(), "MAMADOU SOUMARE".to_string())]
         );
+    }
+
+    /// Le cas du 18/12/2026 : le NIR collé au nom trompait le modèle. Le texte
+    /// lu ne garde que le nom, au même nombre de caractères.
+    #[test]
+    fn le_modele_ne_lit_pas_les_donnees_a_format_strict() {
+        let texte = "Né à Évry : Julie Robert 2 79 11 69 384 027 ; julie@exemple.fr";
+        let (lu, efface) = effacer_formats_stricts(texte).expect("NIR et e-mail présents");
+        assert_eq!(lu.chars().count(), texte.chars().count());
+        assert_eq!(efface.len(), texte.chars().count());
+        assert_eq!(
+            lu.trim_end(),
+            "Né à Évry : Julie Robert                    ;"
+        );
+        // Les offsets du texte lu désignent le nom dans le texte d'origine.
+        let debut = texte.chars().position(|c| c == 'J').unwrap();
+        let e = rogner(
+            texte,
+            vec![entite("PERSON", debut, debut + 12)],
+            Some(&efface),
+        );
+        assert_eq!(
+            to_terms(texte, &e),
+            vec![("PERSON".to_string(), "Julie Robert".to_string())]
+        );
+        assert!(effacer_formats_stricts("Julie Robert habite à Lyon.").is_none());
+    }
+
+    /// Garde-fou : une entité qui enjamberait une donnée effacée est coupée en
+    /// deux, au lieu d'emporter le numéro et d'être écartée en entier.
+    #[test]
+    fn une_entite_qui_enjambe_un_numero_est_coupee_autour() {
+        let texte = "Julie Robert 06 12 34 56 78 Paul Martin";
+        let (_, efface) = effacer_formats_stricts(texte).unwrap();
+        let tout = texte.chars().count();
+        let e = rogner(texte, vec![entite("PERSON", 0, tout)], Some(&efface));
+        assert_eq!(
+            to_terms(texte, &e),
+            vec![
+                ("PERSON".to_string(), "Julie Robert".to_string()),
+                ("PERSON".to_string(), "Paul Martin".to_string()),
+            ]
+        );
+        // Sans rien d'effacé, les entités passent telles quelles.
+        assert_eq!(rogner(texte, vec![entite("PERSON", 0, 12)], None).len(), 1);
+    }
+
+    /// Le cas du 18/12/2026 : « carte Vitale » devenait « carte [PERSON_8] ».
+    #[test]
+    fn la_carte_vitale_n_est_pas_une_personne() {
+        for (texte, mot) in [
+            ("Voici sa carte Vitale.", "Vitale"),
+            ("Présentez la Carte Vitale", "Vitale"),
+            ("carte vitale", "vitale"),
+        ] {
+            let e = entite_sur(texte, "PERSON", mot);
+            assert!(to_terms(texte, &[e]).is_empty(), "« {texte} »");
+        }
+        // Ailleurs, Vitale reste un nom de famille.
+        for (texte, nom) in [
+            ("Écrire à Marco Vitale.", "Marco Vitale"),
+            ("Madame Vitale arrive.", "Vitale"),
+        ] {
+            assert_eq!(
+                to_terms(texte, &[entite_sur(texte, "PERSON", nom)]),
+                vec![("PERSON".to_string(), nom.to_string())],
+                "« {texte} »"
+            );
+        }
     }
 
     #[test]
