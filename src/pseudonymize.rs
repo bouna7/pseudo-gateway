@@ -29,8 +29,15 @@ pub struct CustomTerm {
     pub value: String,
 }
 
-/// Séparateur entre deux groupes de chiffres d'un NIR (voir [`PATTERNS`]).
-const SEPARATEUR_NIR: &str = r"[ \t\u{a0}\u{202f}]{0,2}(?:\r?\n[ \t\u{a0}\u{202f}]{0,2})?";
+/// Une espace, insécables comprises (un PDF en produit volontiers).
+const BLANC: &str = r"[ \t\u{a0}\u{202f}]";
+
+/// Un saut de ligne, entouré d'au plus deux espaces de chaque côté : ce que
+/// laisse une marge de PDF au milieu d'un numéro. Un seul saut : une ligne
+/// vide sépare deux paragraphes, pas deux moitiés d'un numéro.
+fn saut_de_ligne() -> String {
+    format!(r"{BLANC}{{0,2}}\r?\n{BLANC}{{0,2}}")
+}
 
 /// Détecteurs pour les données à format strict. L'ordre compte : on traite
 /// EMAIL/IBAN/CARD avant PHONE pour éviter les faux positifs sur des suites de chiffres.
@@ -61,20 +68,42 @@ const SEPARATEUR_NIR: &str = r"[ \t\u{a0}\u{202f}]{0,2}(?:\r?\n[ \t\u{a0}\u{202f
 /// groupes : jusqu'à deux espaces (y compris insécables, qu'un PDF produit
 /// volontiers), et au plus un saut de ligne. Le jeton ne change pas : la
 /// forme indexée d'un NIR ne garde que ses chiffres.
+///
+/// **Le téléphone et l'IBAN aussi.** Même repli, même fuite : un séparateur
+/// peut être un saut de ligne. Pour l'IBAN, le groupe qui suit un saut de ligne
+/// doit contenir un chiffre — sinon le premier mot en capitales de la ligne
+/// suivante (« BIC », « LE CLIENT ») serait pris pour la fin du numéro. Les
+/// jetons ne changent pas : téléphone et IBAN sont indexés sur leurs seuls
+/// caractères alphanumériques.
 static PATTERNS: Lazy<Vec<(&'static str, Regex)>> = Lazy::new(|| {
+    let saut = saut_de_ligne();
+    // NIR : jusqu'à deux espaces, puis au plus un saut de ligne.
+    let sep_nir = format!(r"{BLANC}{{0,2}}(?:\r?\n{BLANC}{{0,2}})?");
+    // Téléphone : une espace ou un point, ou un saut de ligne.
+    let sep_tel = format!(r"(?:[.\u{{a0}}\u{{202f}} ]|{saut})?");
+    // IBAN : un groupe de 2 à 4 caractères ; après un saut de ligne, il doit
+    // contenir un chiffre (énuméré : le moteur n'a pas d'anticipation).
+    let groupe_chiffre = r"(?:\d[A-Z0-9]{1,3}|[A-Z]\d[A-Z0-9]{0,2}|[A-Z]{2}\d[A-Z0-9]?|[A-Z]{3}\d)";
+    let groupe_iban = format!(r"(?:[ \u{{a0}}\u{{202f}}]?[A-Z0-9]{{2,4}}|{saut}{groupe_chiffre})");
     vec![
         (
             "NIR",
             Regex::new(
                 &r"\b[12]_\d{2}_(?:0[1-9]|1[0-2]|[2-9]\d)_(?:\d{2}|2[AB])_\d{3}_\d{3}(?:_\d{2})?\b"
-                    .replace('_', SEPARATEUR_NIR),
+                    .replace('_', &sep_nir),
             )
             .unwrap(),
         ),
         ("EMAIL", Regex::new(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+").unwrap()),
-        ("IBAN", Regex::new(r"\b[A-Z]{2}\d{2}(?: ?[A-Z0-9]{2,4}){2,7}\b").unwrap()),
+        (
+            "IBAN",
+            Regex::new(&format!(r"\b[A-Z]{{2}}\d{{2}}{groupe_iban}{{2,7}}\b")).unwrap(),
+        ),
         ("CARD", Regex::new(r"\b\d{4}[ -]?\d{4}[ -]?\d{4}[ -]?\d{4}\b").unwrap()),
-        ("PHONE", Regex::new(r"(?:\+33[ .]?|0)[1-9](?:[ .]?\d{2}){4}").unwrap()),
+        (
+            "PHONE",
+            Regex::new(&format!(r"(?:\+33{sep_tel}|0)[1-9](?:{sep_tel}\d{{2}}){{4}}")).unwrap(),
+        ),
     ]
 });
 
@@ -694,6 +723,49 @@ mod tests {
                 "« {ecrit} » → {masque}"
             );
         }
+    }
+
+    /// Même repli de PDF que pour le NIR (18/12/2026) : un téléphone ou un IBAN
+    /// coupé en fin de ligne reste masqué, sous le jeton de la forme d'un tenant.
+    #[tokio::test]
+    async fn un_telephone_ou_un_iban_coupe_en_fin_de_ligne_reste_masque() {
+        let v = vault();
+        for replie in [
+            "tel 06 23 45\n67 89 merci",
+            "tel 06 23 45 67\r\n 89 merci",
+            "tel 06\u{a0}23\u{a0}45\u{a0}67\u{a0}89 merci",
+        ] {
+            let (m, _) = v.pseudonymize("t1", replie, &[]).await.unwrap();
+            assert_eq!(m, "tel [PHONE_1] merci", "{replie:?}");
+        }
+        let (m, _) = v.pseudonymize("t1", "tel 06 23 45 67 89 merci", &[]).await.unwrap();
+        assert_eq!(m, "tel [PHONE_1] merci");
+        // « +33 » replié : masqué aussi (son jeton est celui de « +33 6… »,
+        // distinct de « 06… », comme sur une seule ligne).
+        let (m, _) = v.pseudonymize("t1", "tel +33\n6 23 45 67 89 merci", &[]).await.unwrap();
+        assert_eq!(m, "tel [PHONE_2] merci");
+
+        let iban = "FR76 3000 6000 0112 3456 7890 189";
+        let (seul, _) = v.pseudonymize("t2", &format!("IBAN {iban}."), &[]).await.unwrap();
+        assert_eq!(seul, "IBAN [IBAN_1].");
+        for replie in [
+            "IBAN FR76 3000 6000 0112\n3456 7890 189.",
+            "IBAN FR76 3000 6000 0112 3456\r\n  7890 189.",
+            "IBAN FR76\n3000 6000 0112 3456 7890 189.",
+        ] {
+            let (m, _) = v.pseudonymize("t2", replie, &[]).await.unwrap();
+            assert_eq!(m, "IBAN [IBAN_1].", "{replie:?}");
+        }
+        // La ligne suivante n'est pas avalée : un mot sans chiffre n'est pas la
+        // fin d'un IBAN.
+        let (m, _) = v
+            .pseudonymize("t2", &format!("IBAN {iban}\nBIC BNPAFRPP"), &[])
+            .await
+            .unwrap();
+        assert_eq!(m, "IBAN [IBAN_1]\nBIC BNPAFRPP");
+        // Une ligne vide coupe toujours.
+        let (m, _) = v.pseudonymize("t3", "tel 06 23 45\n\n67 89", &[]).await.unwrap();
+        assert!(!m.contains("PHONE_"), "{m}");
     }
 
     /// Le numéro de sécurité sociale, sous ses écritures courantes, et le même

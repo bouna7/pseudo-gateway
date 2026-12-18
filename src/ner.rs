@@ -400,16 +400,23 @@ pub fn noms_de_famille(termes: &[(String, String)]) -> Vec<(String, String)> {
 /// le seul point de passage des entités du NER vers le coffre, pour
 /// l'endpoint comme pour le proxy.
 pub fn to_terms(text: &str, entities: &[PresidioEntity]) -> Vec<(String, String)> {
+    // Une seule copie du texte en caractères pour toutes les entités : un PDF
+    // indexé fait des centaines de milliers de caractères et des centaines
+    // d'entités, et la copie par entité coûtait leur produit.
+    let chars: Vec<char> = text.chars().collect();
     entities
         .iter()
         .filter_map(|e| {
             let typ = map_type(&e.entity_type)?;
             let start = if typ == "ORG" {
-                completer_raison_sociale(text, e.start, e.end)
+                completer_raison_sociale(&chars, e.start, e.end)
             } else {
                 e.start
             };
-            let mut value = char_slice(text, start, e.end)?;
+            if start >= e.end || e.end > chars.len() {
+                return None;
+            }
+            let mut value: String = chars[start..e.end].iter().collect();
             if typ == "PERSON" {
                 // « Madame Clara Lemoine » et « Clara Lemoine » doivent
                 // partager un jeton : la civilité reste en clair.
@@ -419,8 +426,7 @@ pub fn to_terms(text: &str, entities: &[PresidioEntity]) -> Vec<(String, String)
                 return None;
             }
             // « carte Vitale » : le mot n'est écarté que dans l'expression.
-            let chars: Vec<char> = text.chars().collect();
-            let precedent = mot_precedent(&chars, start.min(chars.len()))
+            let precedent = mot_precedent(&chars, start)
                 .map(|d| chars[d..start - 1].iter().collect::<String>());
             if exclusions::est_dans_une_expression_figee(precedent.as_deref(), &value) {
                 return None;
@@ -454,18 +460,18 @@ const RECUL_MAX: usize = 4;
 /// Une valeur qui porte déjà un nom (« Acme Hosting ») n'est pas touchée. Et
 /// si le recul ne trouve aucun nom, la valeur reste un suffixe seul, que
 /// `est_faux_positif` écarte.
-fn completer_raison_sociale(text: &str, start: usize, end: usize) -> usize {
-    let Some(valeur) = char_slice(text, start, end) else {
+fn completer_raison_sociale(chars: &[char], start: usize, end: usize) -> usize {
+    if start >= end || end > chars.len() {
         return start;
-    };
+    }
+    let valeur: String = chars[start..end].iter().collect();
     if !exclusions::est_un_suffixe_de_societe(&valeur) {
         return start;
     }
-    let chars: Vec<char> = text.chars().collect();
     let mut debut = start; // ce qui est acquis
     let mut curseur = start; // où en est l'exploration
     for _ in 0..RECUL_MAX {
-        let Some(d) = mot_precedent(&chars, curseur) else {
+        let Some(d) = mot_precedent(chars, curseur) else {
             break;
         };
         let mot: String = chars[d..curseur - 1].iter().collect();
@@ -866,6 +872,10 @@ mod tests {
             let e = entite_sur(texte, "PERSON", mot);
             assert!(to_terms(texte, &[e]).is_empty(), "« {texte} »");
         }
+        // L'expression entière, rendue en lieu (mesuré le 18/12/2026).
+        let texte = "Claire Martin, carte Vitale à jour.";
+        let e = entite_sur(texte, "LOCATION", "carte Vitale");
+        assert!(to_terms(texte, &[e]).is_empty());
         // Ailleurs, Vitale reste un nom de famille.
         for (texte, nom) in [
             ("Écrire à Marco Vitale.", "Marco Vitale"),
