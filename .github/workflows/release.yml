@@ -30,8 +30,6 @@ jobs:
           - { target: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm, archive: tar.gz }
           - { target: x86_64-pc-windows-msvc, os: windows-latest, archive: zip }
           - { target: aarch64-pc-windows-msvc, os: windows-latest, archive: zip }
-          - { target: x86_64-apple-darwin, os: macos-latest, archive: tar.gz }
-          - { target: aarch64-apple-darwin, os: macos-latest, archive: tar.gz }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -46,7 +44,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y musl-tools
       - run: cargo build --release --locked --target ${{ matrix.target }}
 
-      - name: Archive (Linux / macOS)
+      - name: Archive (Linux)
         if: matrix.archive == 'tar.gz'
         shell: bash
         run: |
@@ -74,8 +72,46 @@ jobs:
           name: docker-${{ matrix.target }}
           path: target/${{ matrix.target }}/release/pseudo-gateway
 
+  # macOS à part, et une seule machine pour les deux architectures : les
+  # machines macOS de GitHub sont les plus rares. Le 17/12/2026, les deux tâches
+  # macOS de la 0.5.12 ont attendu 15 minutes puis été annulées (« not acquired
+  # by Runner ») ; comme l'image Docker attendait tous les binaires, elle n'a
+  # pas été publiée non plus. La machine Apple Silicon compile aussi la cible
+  # Intel : une seule machine à obtenir au lieu de deux.
+  binaries-macos:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: macos
+      - run: cargo build --release --locked --target aarch64-apple-darwin --target x86_64-apple-darwin
+      - name: Archives
+        shell: bash
+        run: |
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            name="pseudo-gateway-$target"
+            mkdir -p "dist/$name"
+            cp "target/$target/release/pseudo-gateway" README.md .env.example "dist/$name/"
+            tar -C dist -czf "dist/$name.tar.gz" "$name"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bin-aarch64-apple-darwin
+          path: dist/pseudo-gateway-aarch64-apple-darwin.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bin-x86_64-apple-darwin
+          path: dist/pseudo-gateway-x86_64-apple-darwin.tar.gz
+
+  # La Release attend TOUS les binaires, macOS compris : elle ne paraît
+  # qu'entière. Si macOS manque, « Re-run failed jobs » la complète.
   github-release:
-    needs: binaries
+    needs: [binaries, binaries-macos]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     steps:
@@ -96,6 +132,7 @@ jobs:
           files: dist/*
           generate_release_notes: true
 
+  # L'image ne contient que les binaires Linux : elle n'attend pas macOS.
   image:
     needs: binaries
     runs-on: ubuntu-24.04
