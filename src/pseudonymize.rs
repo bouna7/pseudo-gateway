@@ -29,6 +29,9 @@ pub struct CustomTerm {
     pub value: String,
 }
 
+/// Séparateur entre deux groupes de chiffres d'un NIR (voir [`PATTERNS`]).
+const SEPARATEUR_NIR: &str = r"[ \t\u{a0}\u{202f}]{0,2}(?:\r?\n[ \t\u{a0}\u{202f}]{0,2})?";
+
 /// Détecteurs pour les données à format strict. L'ordre compte : on traite
 /// EMAIL/IBAN/CARD avant PHONE pour éviter les faux positifs sur des suites de chiffres.
 ///
@@ -49,12 +52,24 @@ pub struct CustomTerm {
 /// modèle de langage qui l'a fait remarquer en le lisant en clair dans un
 /// dossier par ailleurs masqué (13/12/2026). Le mois refuse `00` et `13` à
 /// `19`, ce qui écarte l'essentiel des suites de chiffres quelconques.
+///
+/// **Le NIR peut être coupé par un retour à la ligne.** Un PDF met en page le
+/// numéro et le replie où tombe la marge : le texte extrait portait
+/// « 2 85 07 75\n 123 456 78 », que l'ancienne regex — une espace au plus
+/// entre deux groupes — ne reconnaissait pas, et le numéro partait en clair
+/// dans un accord de confidentialité (constaté le 18/12/2026). Entre deux
+/// groupes : jusqu'à deux espaces (y compris insécables, qu'un PDF produit
+/// volontiers), et au plus un saut de ligne. Le jeton ne change pas : la
+/// forme indexée d'un NIR ne garde que ses chiffres.
 static PATTERNS: Lazy<Vec<(&'static str, Regex)>> = Lazy::new(|| {
     vec![
         (
             "NIR",
-            Regex::new(r"\b[12] ?\d{2} ?(?:0[1-9]|1[0-2]|[2-9]\d) ?(?:\d{2}|2[AB]) ?\d{3} ?\d{3}(?: ?\d{2})?\b")
-                .unwrap(),
+            Regex::new(
+                &r"\b[12]_\d{2}_(?:0[1-9]|1[0-2]|[2-9]\d)_(?:\d{2}|2[AB])_\d{3}_\d{3}(?:_\d{2})?\b"
+                    .replace('_', SEPARATEUR_NIR),
+            )
+            .unwrap(),
         ),
         ("EMAIL", Regex::new(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+").unwrap()),
         ("IBAN", Regex::new(r"\b[A-Z]{2}\d{2}(?: ?[A-Z0-9]{2,4}){2,7}\b").unwrap()),
@@ -702,6 +717,25 @@ mod tests {
         let (b, _) = v.pseudonymize("t2", "n° 288064410908231", &[]).await.unwrap();
         assert_eq!(a, "n° [NIR_1]");
         assert_eq!(b, "n° [NIR_1]");
+
+        // Le cas du 18/12/2026 : un PDF replie le numéro en fin de ligne. Il
+        // reste masqué, sous le même jeton que sur une seule ligne.
+        for replie in [
+            "n° 2 88 06 44\n 109 082 31",
+            "n° 2 88 06 44 109\r\n082 31",
+            "n° 2\u{a0}88\u{a0}06\u{a0}44\u{a0}109\u{a0}082\u{a0}31",
+            "n° 2 88 06  44 109 082 31",
+        ] {
+            let (m, _) = v.pseudonymize("t2", replie, &[]).await.unwrap();
+            assert_eq!(m, "n° [NIR_1]", "{replie:?}");
+        }
+        // Une ligne vide coupe le numéro : ce ne sont plus deux lignes d'un
+        // même paragraphe.
+        let (coupe, _) = v
+            .pseudonymize("t4", "réf 2 88 06 44\n\n109 082 31", &[])
+            .await
+            .unwrap();
+        assert!(!coupe.contains("NIR_"), "{coupe}");
 
         // Ni un téléphone, ni une carte, ni un montant ne deviennent un NIR.
         let (autres, _) = v
