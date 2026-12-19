@@ -444,7 +444,7 @@ jamais interprétée ici. Les réponses en flux (SSE) sont prises en charge.
     ),
     paths(
         health, health_ner, pseudonymize, depseudonymize, me, signup,
-        crate::admin::reindex,
+        crate::admin::reindex, crate::admin::lancer_lien, crate::admin::etat_lien,
         crate::admin::create_account, crate::admin::list_accounts, crate::admin::get_account,
         crate::admin::update_account, crate::admin::issue_key, crate::admin::revoke_key,
         crate::admin::list_espaces, crate::admin::sonder,

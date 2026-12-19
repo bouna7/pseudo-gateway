@@ -273,6 +273,10 @@ le modèle français, voir `integrations/ner/`).
 - Un **nonce de 96 bits neuf par valeur** chiffrée (jamais réutilisé).
 - Blob stocké = `key_id(4) || nonce(12) || ciphertext` ; le `key_id` rend le blob
   auto-descriptif (rotation sans réchiffrement) et GCM garantit l'intégrité.
+- **Chaque valeur est liée à son espace et à son jeton** (depuis la 0.5.19) : ils
+  entrent dans le calcul d'authenticité de GCM. Recopiée ailleurs dans le store,
+  une valeur ne se déchiffre plus. Une version antérieure ne lit pas ce format :
+  on ne revient pas en dessous de la 0.5.19 une fois des valeurs créées.
 - **Rotation** : ajouter `PSEUDO_KEY_<n+1>`, passer `PSEUDO_CURRENT_KEY_ID=<n+1>`,
   redémarrer. Les nouveaux blobs utilisent la nouvelle clé ; les anciens restent
   déchiffrables tant que leur version est présente. La clé d'index (`PSEUDO_INDEX_KEY`)
@@ -576,6 +580,42 @@ librement son `tenant_id`, comme avant. Ne la donnez jamais à un tiers.
 | `GET /admin/accounts/{id}/espaces` | `X-Admin-Key` | Espaces de jetons du compte, et le `tenant_id` qui vise chacun |
 | `POST /admin/accounts/{id}/sonde` | `X-Admin-Key` | Pourquoi un jeton n'est pas restitué — **sans rendre la valeur** |
 | `POST/GET /admin/invitations`, `DELETE /admin/invitations/{code}` | `X-Admin-Key` | Liens d'invitation : créer, suivre, révoquer |
+| `POST /admin/lien`, `GET /admin/lien` | `X-Admin-Key` | Lier à leur jeton les valeurs chiffrées avant la 0.5.19 — voir [ci-dessous](#lier-les-valeurs-chiffrées-avant-la-0519) |
+
+### Lier les valeurs chiffrées avant la 0.5.19
+
+Les valeurs stockées par une version antérieure restent lisibles, mais ne sont
+pas liées à leur jeton. Un passage les rechiffre, sur tous les espaces :
+
+```bash
+# 1. Compter, sans rien écrire (c'est le mode par défaut)
+curl -X POST https://votre-domaine.exemple/admin/lien \
+  -H "X-Admin-Key: $ADMIN_API_KEY" -H 'Content-Type: application/json' -d '{}'
+
+# 2. Suivre : "etat" passe de "en_cours" à "termine"
+curl https://votre-domaine.exemple/admin/lien -H "X-Admin-Key: $ADMIN_API_KEY"
+
+# 3. Lier réellement
+curl -X POST https://votre-domaine.exemple/admin/lien \
+  -H "X-Admin-Key: $ADMIN_API_KEY" -H 'Content-Type: application/json' \
+  -d '{"simulation": false}'
+```
+
+**Rien ne change pour un texte déjà masqué.** Ni le nom des jetons, ni leur
+numérotation, ni les index ne sont touchés : un document indexé dans une autre
+application se restitue après exactement comme avant. Seule change la façon dont
+chaque valeur est chiffrée dans le store.
+
+Le passage tourne en tâche de fond, sans arrêter le service (compter une
+seconde pour un millier de valeurs). Chaque valeur est traitée seule, relue
+avant d'être écrite, et n'est remplacée que si elle n'a pas bougé entre-temps :
+une coupure en plein passage ne perd rien, et il se relance sans risque — les
+valeurs déjà liées sont comptées dans `deja_liees` et laissées telles quelles.
+`illisibles` compte les valeurs chiffrées sous une clé qui n'est plus chargée :
+elles ne sont pas touchées.
+
+Sauvegardez tout de même le store avant le premier passage réel, comme avant
+toute opération qui réécrit des données.
 
 **Un jeton qui ne revient pas.** Une restitution qui laisse `[EMAIL_1]` intact
 et l'inscrit dans `unresolved` a deux causes, que l'API publique ne distingue

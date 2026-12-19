@@ -47,6 +47,21 @@ pub trait VaultStore: Send + Sync {
     async fn blob_for_token(&self, tenant: &str, token: &str)
         -> Result<Option<Vec<u8>>, VaultError>;
 
+    /// Remplace le blob de `token` par `nouveau`, **seulement s'il vaut encore
+    /// `ancien`**. Renvoie `false` sans rien écrire dans le cas contraire, ou si
+    /// le jeton n'existe pas.
+    ///
+    /// Sert au rechiffrement d'une valeur déjà stockée : la comparaison garantit
+    /// qu'on ne remplace que ce qu'on a lu, même si deux passages tournent en
+    /// même temps. Jamais de création, jamais de suppression.
+    async fn replace_blob(
+        &self,
+        tenant: &str,
+        token: &str,
+        ancien: &[u8],
+        nouveau: &[u8],
+    ) -> Result<bool, VaultError>;
+
     /// Fait pointer un index aveugle de PLUS vers un jeton existant.
     ///
     /// Sert à rattacher la forme canonique d'une valeur au jeton qu'elle avait
@@ -151,6 +166,23 @@ impl VaultStore for InMemoryVaultStore {
             .cloned())
     }
 
+    async fn replace_blob(
+        &self,
+        tenant: &str,
+        token: &str,
+        ancien: &[u8],
+        nouveau: &[u8],
+    ) -> Result<bool, VaultError> {
+        let mut guard = self.inner.lock().map_err(|_| VaultError::Poisoned)?;
+        match guard.tokens.get_mut(&(tenant.to_owned(), token.to_owned())) {
+            Some(blob) if blob.as_slice() == ancien => {
+                *blob = nouveau.to_vec();
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
     async fn alias_index(&self, tenant: &str, bi: &str, token: &str) -> Result<(), VaultError> {
         let mut guard = self.inner.lock().map_err(|_| VaultError::Poisoned)?;
         guard
@@ -214,6 +246,18 @@ redis.call('SET', KEYS[2], ARGV[2])
 return ARGV[1]
 "#;
 
+/// Remplace un blob s'il n'a pas changé depuis sa lecture (voir
+/// `VaultStore::replace_blob`).
+///
+///   KEYS[1] = clé du jeton   ARGV[1] = blob attendu   ARGV[2] = nouveau blob
+const REPLACE_BLOB_LUA: &str = r#"
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+  redis.call('SET', KEYS[1], ARGV[2])
+  return 1
+end
+return 0
+"#;
+
 /// Coffre persistant adossé à Redis. Le jeton créé survit aux redémarrages du
 /// service (et de Redis si la persistance AOF/RDB est activée — cf. docker-compose).
 ///
@@ -222,6 +266,7 @@ return ARGV[1]
 pub struct RedisVaultStore {
     conn: ConnectionManager,
     commit: Script,
+    replace: Script,
 }
 
 impl RedisVaultStore {
@@ -234,6 +279,7 @@ impl RedisVaultStore {
         Ok(Self {
             conn,
             commit: Script::new(COMMIT_TOKEN_LUA),
+            replace: Script::new(REPLACE_BLOB_LUA),
         })
     }
 
@@ -326,6 +372,25 @@ impl VaultStore for RedisVaultStore {
             .await
             .map_err(|e| VaultError::Store(e.to_string()))?;
         Ok(blob)
+    }
+
+    async fn replace_blob(
+        &self,
+        tenant: &str,
+        token: &str,
+        ancien: &[u8],
+        nouveau: &[u8],
+    ) -> Result<bool, VaultError> {
+        let mut conn = self.conn.clone();
+        let remplace: u8 = self
+            .replace
+            .key(format!("{}:tok:{}", Self::ns(tenant), token))
+            .arg(ancien)
+            .arg(nouveau)
+            .invoke_async(&mut conn)
+            .await
+            .map_err(|e| VaultError::Store(e.to_string()))?;
+        Ok(remplace == 1)
     }
 
     async fn alias_index(&self, tenant: &str, bi: &str, token: &str) -> Result<(), VaultError> {
@@ -423,6 +488,16 @@ mod tests {
             .expect("enregistrement idempotent");
         assert_eq!(tok, tok2);
         assert_eq!(store.blob_for_token("tenantA", &autre).await.unwrap(), None);
+
+        // Remplacement : seulement si le blob est encore celui qu'on a lu.
+        assert!(!store.replace_blob("tenantA", &tok, b"pas le bon", b"x").await.unwrap());
+        assert!(!store.replace_blob("tenantA", &autre, b"", b"x").await.unwrap());
+        assert!(store.replace_blob("tenantA", &tok, b"secret@x.fr", b"\x80binaire\x00").await.unwrap());
+        assert_eq!(
+            store.blob_for_token("tenantA", &tok).await.unwrap().as_deref(),
+            Some(&b"\x80binaire\x00"[..])
+        );
+        assert!(store.replace_blob("tenantA", &tok, b"\x80binaire\x00", b"secret@x.fr").await.unwrap());
         // Lookup index + blob.
         assert_eq!(store.token_for_index("tenantA", bi).await.unwrap(), Some(tok.clone()));
         assert_eq!(

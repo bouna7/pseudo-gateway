@@ -124,6 +124,11 @@ impl Keyring {
         out
     }
 
+    /// `true` si ce blob est déjà lié à son jeton (format de la 0.5.19).
+    pub fn est_lie(blob: &[u8]) -> bool {
+        blob.first().is_some_and(|octet| octet & 0x80 != 0)
+    }
+
     /// Le format d'avant la 0.5.19 : la valeur n'est liée à rien.
     #[cfg(test)]
     pub fn encrypt_sans_lien(&self, plaintext: &str) -> Vec<u8> {

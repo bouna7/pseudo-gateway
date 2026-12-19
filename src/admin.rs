@@ -63,6 +63,47 @@ pub async fn reindex(
     }))
 }
 
+#[derive(Deserialize, ToSchema)]
+pub struct LienReq {
+    /// `true` par défaut : compte ce qui serait fait, sans rien écrire. Passez
+    /// `false` pour lier réellement les valeurs.
+    pub simulation: Option<bool>,
+}
+
+/// Lie à leur jeton les valeurs chiffrées avant la 0.5.19.
+///
+/// Depuis la 0.5.19, une valeur est chiffrée pour son espace et son jeton :
+/// recopiée ailleurs dans le store, elle ne se déchiffre plus. Les valeurs
+/// stockées auparavant ne portent pas ce lien. Ce passage les rechiffre, sur
+/// tous les espaces, en tâche de fond : suivez-le avec `GET /admin/lien`.
+///
+/// Rien ne change pour un texte déjà masqué : ni le nom des jetons, ni leur
+/// numérotation. Chaque valeur est relue avant d'être écrite ; une interruption
+/// ne perd rien, et le passage se relance sans risque. Sauvegardez tout de même
+/// le store avant le premier passage réel.
+#[utoipa::path(post, path = "/admin/lien", tag = "admin",
+    request_body = LienReq, security(("admin_key" = [])),
+    responses((status = 202, body = crate::pseudonymize::BilanLien),
+              (status = 400, body = ErrorBody), (status = 401, body = ErrorBody)))]
+pub async fn lancer_lien(
+    State(st): State<AppState>,
+    ApiJson(req): ApiJson<LienReq>,
+) -> Result<(StatusCode, Json<crate::pseudonymize::BilanLien>), AppError> {
+    let simulation = req.simulation.unwrap_or(true);
+    let depart = st.vault.lancer_lien(simulation).ok_or_else(|| {
+        AppError::BadRequest("un passage est déjà en cours : suivez-le avec GET /admin/lien".into())
+    })?;
+    tracing::info!(simulation, "rattachement des valeurs à leur jeton : passage lancé");
+    Ok((StatusCode::ACCEPTED, Json(depart)))
+}
+
+/// Où en est le dernier passage lancé par `POST /admin/lien`.
+#[utoipa::path(get, path = "/admin/lien", tag = "admin", security(("admin_key" = [])),
+    responses((status = 200, body = crate::pseudonymize::BilanLien), (status = 401, body = ErrorBody)))]
+pub async fn etat_lien(State(st): State<AppState>) -> Json<crate::pseudonymize::BilanLien> {
+    Json(st.vault.etat_lien())
+}
+
 /// Un espace de jetons du compte, et ce qu'il faut envoyer pour le viser.
 #[derive(Serialize, ToSchema)]
 pub struct EspaceView {

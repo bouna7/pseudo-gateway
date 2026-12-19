@@ -205,6 +205,9 @@ pub fn plages_strictes(text: &str) -> Vec<(usize, usize)> {
     donnees_strictes(text).into_iter().map(|(_, debut, fin)| (debut, fin)).collect()
 }
 
+/// Le nom d'un jeton, sans crochets, et rien d'autre.
+static NOM_DE_JETON: Lazy<Regex> = Lazy::new(|| Regex::new(r"^[A-Z]+_\d+$").unwrap());
+
 /// Reconnaît un jeton `[TYPE_N]` lors du dé-jetonnage.
 static TOKEN_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"\[([A-Z]+_\d+)\]").unwrap());
 
@@ -355,14 +358,168 @@ fn fusionner_adresses(text: &str, hits: &mut Vec<Hit>) {
 
 /// Coffre logique : détient les clés (chiffrement + blind index) et délègue la
 /// persistance à un [`VaultStore`] interchangeable (mémoire, Redis, …).
+/// Où en est le rattachement des anciennes valeurs à leur jeton
+/// ([`Vault::lancer_lien`]).
+#[derive(Clone, Debug, PartialEq, serde::Serialize, utoipa::ToSchema)]
+pub struct BilanLien {
+    /// `jamais_lance`, `en_cours`, `termine` ou `echec`.
+    pub etat: &'static str,
+    /// `true` : rien n'a été écrit, les nombres disent ce qui le serait.
+    pub simulation: bool,
+    /// Espaces de jetons parcourus.
+    pub espaces: usize,
+    /// Valeurs examinées.
+    pub examinees: usize,
+    /// Valeurs déjà liées à leur jeton : laissées telles quelles.
+    pub deja_liees: usize,
+    /// Valeurs liées par ce passage (en simulation : qui le seraient).
+    pub liees: usize,
+    /// Valeurs chiffrées sous une clé qui n'est plus chargée : laissées
+    /// telles quelles, elles étaient déjà illisibles.
+    pub illisibles: usize,
+    /// Valeurs qui ont changé entre leur lecture et leur écriture : laissées
+    /// telles quelles, un nouveau passage les reprendra.
+    pub modifiees: usize,
+    pub erreur: Option<String>,
+}
+
+impl BilanLien {
+    fn nouveau(etat: &'static str, simulation: bool) -> Self {
+        BilanLien {
+            etat,
+            simulation,
+            espaces: 0,
+            examinees: 0,
+            deja_liees: 0,
+            liees: 0,
+            illisibles: 0,
+            modifiees: 0,
+            erreur: None,
+        }
+    }
+}
+
 pub struct Vault {
     keyring: Keyring,
     store: Arc<dyn VaultStore>,
+    lien: std::sync::Mutex<BilanLien>,
 }
 
 impl Vault {
     pub fn new(keyring: Keyring, store: Arc<dyn VaultStore>) -> Self {
-        Vault { keyring, store }
+        Vault {
+            keyring,
+            store,
+            lien: std::sync::Mutex::new(BilanLien::nouveau("jamais_lance", true)),
+        }
+    }
+
+    /// Lie à son jeton chaque valeur de `tenant` encore à l'ancien format.
+    ///
+    /// # Ce qui ne change pas
+    ///
+    /// Ni le nom des jetons, ni leur numérotation, ni les index : un texte déjà
+    /// masqué — un document indexé ailleurs, une conversation — se restitue
+    /// après exactement comme avant. Seule change la façon dont la valeur est
+    /// chiffrée dans le store.
+    ///
+    /// # Précautions
+    ///
+    /// Chaque valeur est traitée seule. Le nouveau blob est relu avant d'être
+    /// écrit, et il ne remplace l'ancien que si celui-ci n'a pas bougé depuis sa
+    /// lecture. Une interruption laisse donc chaque valeur lisible, à l'ancien
+    /// format ou au nouveau, et le passage se relance sans risque. Une valeur
+    /// illisible (clé absente) n'est pas touchée.
+    pub async fn lier_espace(
+        &self,
+        tenant: &str,
+        simulation: bool,
+        bilan: &mut BilanLien,
+    ) -> Result<(), VaultError> {
+        for (token, blob) in self.store.tokens(tenant).await? {
+            if !NOM_DE_JETON.is_match(&token) {
+                continue;
+            }
+            bilan.examinees += 1;
+            if Keyring::est_lie(&blob) {
+                bilan.deja_liees += 1;
+                continue;
+            }
+            let Some(valeur) = self.keyring.decrypt(&blob, tenant, &token) else {
+                bilan.illisibles += 1;
+                continue;
+            };
+            let nouveau = self.keyring.encrypt(&valeur, tenant, &token);
+            if self.keyring.decrypt(&nouveau, tenant, &token).as_deref() != Some(valeur.as_str()) {
+                return Err(VaultError::Store(format!(
+                    "relecture impossible après rechiffrement de {token} : rien n'a été écrit"
+                )));
+            }
+            if simulation || self.store.replace_blob(tenant, &token, &blob, &nouveau).await? {
+                bilan.liees += 1;
+            } else {
+                bilan.modifiees += 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// Où en est le dernier passage.
+    pub fn etat_lien(&self) -> BilanLien {
+        self.lien.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Lance, en tâche de fond, [`Self::lier_espace`] sur tous les espaces du
+    /// store. `None` si un passage est déjà en cours.
+    ///
+    /// En tâche de fond parce qu'un store de quelques dizaines de milliers de
+    /// valeurs dépasse le délai d'une requête : l'appelant suit l'avancement
+    /// avec [`Self::etat_lien`].
+    pub fn lancer_lien(self: &Arc<Self>, simulation: bool) -> Option<BilanLien> {
+        let depart = BilanLien::nouveau("en_cours", simulation);
+        {
+            let mut etat = self.lien.lock().unwrap_or_else(|e| e.into_inner());
+            if etat.etat == "en_cours" {
+                return None;
+            }
+            *etat = depart.clone();
+        }
+        let coffre = self.clone();
+        let mut bilan = depart.clone();
+        tokio::spawn(async move {
+            let publier = |b: &BilanLien| {
+                *coffre.lien.lock().unwrap_or_else(|e| e.into_inner()) = b.clone();
+            };
+            let resultat = async {
+                for (espace, _) in coffre.store.espaces("").await? {
+                    coffre.lier_espace(&espace, simulation, &mut bilan).await?;
+                    bilan.espaces += 1;
+                    publier(&bilan);
+                }
+                Ok::<(), VaultError>(())
+            }
+            .await;
+            match resultat {
+                Ok(()) => bilan.etat = "termine",
+                Err(e) => {
+                    bilan.etat = "echec";
+                    bilan.erreur = Some(e.to_string());
+                }
+            }
+            tracing::info!(
+                etat = bilan.etat,
+                simulation,
+                espaces = bilan.espaces,
+                examinees = bilan.examinees,
+                liees = bilan.liees,
+                deja_liees = bilan.deja_liees,
+                illisibles = bilan.illisibles,
+                modifiees = bilan.modifiees,
+                "rattachement des valeurs à leur jeton"
+            );
+            publier(&bilan);
+        });
+        Some(depart)
     }
 
     /// Sonde la disponibilité du store sous-jacent (pour `GET /health`).
@@ -668,6 +825,90 @@ mod tests {
             "paul@exemple.fr [EMAIL_2]"
         );
         assert_eq!(v.sonder("acc_victime", "EMAIL_2").await.unwrap(), Sonde::CleManquante);
+    }
+
+    /// La migration des valeurs d'avant la 0.5.19 : tout ce dont un texte déjà
+    /// masqué dépend — nom du jeton, index — reste en place.
+    #[tokio::test]
+    async fn les_anciennes_valeurs_sont_liees_sans_changer_de_jeton() {
+        let cle = [9u8; 32];
+        let ancien = Keyring::from_master(&cle);
+        let store = Arc::new(InMemoryVaultStore::new());
+        // Un store d'avant : la valeur est chiffrée sans lien avec son jeton.
+        let bi = ancien.blind_index("acc_a:dossier", "EMAIL", "paul@exemple.fr");
+        let blob = ancien.encrypt_sans_lien("paul@exemple.fr");
+        let jeton = store.reserve_token("acc_a:dossier", "EMAIL").await.unwrap();
+        store.commit_token("acc_a:dossier", &bi, &jeton, &blob).await.unwrap();
+        // Une valeur sous une clé qui n'est plus là, et un nom qui n'est pas un jeton.
+        let perdu = Keyring::from_master(&[1u8; 32]).encrypt_sans_lien("x");
+        let illisible = store.reserve_token("acc_a:dossier", "PERSON").await.unwrap();
+        store.commit_token("acc_a:dossier", "autre-index", &illisible, &perdu).await.unwrap();
+        store.commit_token("acc_a:dossier", "index-3", "pas un jeton", &blob).await.unwrap();
+
+        let v = Vault::new(Keyring::from_master(&cle), store.clone());
+        let lire = || store.blob_for_token("acc_a:dossier", "EMAIL_1");
+
+        // Simulation : les nombres, et rien d'écrit.
+        let mut bilan = BilanLien::nouveau("en_cours", true);
+        v.lier_espace("acc_a:dossier", true, &mut bilan).await.unwrap();
+        assert_eq!((bilan.examinees, bilan.liees, bilan.illisibles), (2, 1, 1));
+        assert_eq!(lire().await.unwrap().unwrap(), blob);
+
+        // Passage réel.
+        let mut bilan = BilanLien::nouveau("en_cours", false);
+        v.lier_espace("acc_a:dossier", false, &mut bilan).await.unwrap();
+        assert_eq!((bilan.examinees, bilan.liees, bilan.illisibles, bilan.modifiees), (2, 1, 1, 0));
+        let lie = lire().await.unwrap().unwrap();
+        assert!(Keyring::est_lie(&lie) && lie != blob);
+        // Le jeton rend la même valeur, et la même valeur retrouve le même jeton.
+        assert_eq!(v.depseudonymize("acc_a:dossier", "[EMAIL_1]").await.unwrap(), "paul@exemple.fr");
+        let (masque, _) = v.pseudonymize("acc_a:dossier", "paul@exemple.fr", &[]).await.unwrap();
+        assert_eq!(masque, "[EMAIL_1]");
+        // Ce qui était illisible, ou n'était pas un jeton, n'a pas été touché.
+        assert_eq!(store.blob_for_token("acc_a:dossier", &illisible).await.unwrap().unwrap(), perdu);
+        assert_eq!(store.blob_for_token("acc_a:dossier", "pas un jeton").await.unwrap().unwrap(), blob);
+
+        // La valeur liée ne se lit plus ailleurs.
+        let ailleurs = store.reserve_token("acc_b", "EMAIL").await.unwrap();
+        store.commit_token("acc_b", "index-forgé", &ailleurs, &lie).await.unwrap();
+        assert_eq!(v.depseudonymize("acc_b", "[EMAIL_1]").await.unwrap(), "[EMAIL_1]");
+
+        // Relancer ne refait rien.
+        let mut bilan = BilanLien::nouveau("en_cours", false);
+        v.lier_espace("acc_a:dossier", false, &mut bilan).await.unwrap();
+        assert_eq!((bilan.deja_liees, bilan.liees), (1, 0));
+        assert_eq!(lire().await.unwrap().unwrap(), lie);
+    }
+
+    /// Le passage complet, en tâche de fond, sur tous les espaces.
+    #[tokio::test]
+    async fn le_passage_de_fond_couvre_tous_les_espaces() {
+        let cle = [9u8; 32];
+        let ancien = Keyring::from_master(&cle);
+        let store = Arc::new(InMemoryVaultStore::new());
+        for (i, espace) in ["acc_a", "acc_a:dossier", "_global"].into_iter().enumerate() {
+            let jeton = store.reserve_token(espace, "EMAIL").await.unwrap();
+            let blob = ancien.encrypt_sans_lien(&format!("p{i}@exemple.fr"));
+            store.commit_token(espace, &format!("index-{i}"), &jeton, &blob).await.unwrap();
+        }
+        let v = Arc::new(Vault::new(Keyring::from_master(&cle), store.clone()));
+        assert_eq!(v.etat_lien().etat, "jamais_lance");
+
+        assert_eq!(v.lancer_lien(false).unwrap().etat, "en_cours");
+        let mut bilan = v.etat_lien();
+        for _ in 0..200 {
+            if bilan.etat != "en_cours" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            bilan = v.etat_lien();
+        }
+        assert_eq!(
+            (bilan.etat, bilan.espaces, bilan.examinees, bilan.liees, bilan.erreur.clone()),
+            ("termine", 3, 3, 3, None)
+        );
+        assert_eq!(v.depseudonymize("_global", "[EMAIL_1]").await.unwrap(), "p2@exemple.fr");
+        assert!(Keyring::est_lie(&store.blob_for_token("acc_a", "EMAIL_1").await.unwrap().unwrap()));
     }
 
     /// Deux demandes simultanées pour la même valeur neuve : un seul jeton, et

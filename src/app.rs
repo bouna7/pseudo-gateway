@@ -233,6 +233,7 @@ pub fn router(state: AppState, cfg: &HttpConfig) -> Router {
             .route("/admin/invitations/:code", delete(admin::revoke_invitation))
             .route("/admin/key", post(admin::rotate_admin_key))
             .route("/admin/reindex/:tenant", post(admin::reindex))
+            .route("/admin/lien", post(admin::lancer_lien).get(admin::etat_lien))
             .route("/admin/accounts/:id/keys", post(admin::issue_key))
             .route("/admin/accounts/:id/espaces", get(admin::list_espaces))
             .route("/admin/accounts/:id/sonde", post(admin::sonder))
