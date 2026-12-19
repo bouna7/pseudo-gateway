@@ -725,6 +725,125 @@ $reponse = appelerVotreIA($propre->text);
 echo $gw->depseudonymize($reponse), "\n"; // Résumé : Marie Dupont (marie@exemple.fr) a signé.
 ```
 
+### Avec un vrai modèle : Claude
+
+Trois programmes complets, à lancer à côté du client de la passerelle. Ils
+demandent une variable de plus, `ANTHROPIC_API_KEY`, et utilisent le SDK officiel
+d'Anthropic. Chaque lancement est un appel facturé par Anthropic.
+
+| Langage | Programme | Installer | Lancer |
+|---|---|---|---|
+| Python | [`exemple_claude.py`](integrations/python/exemple_claude.py) | `pip install anthropic` | `python exemple_claude.py` |
+| JavaScript | [`exemple-claude.mjs`](integrations/javascript/exemple-claude.mjs) | `npm install @anthropic-ai/sdk` | `node exemple-claude.mjs` |
+| PHP 8.2+ | [`exemple-claude.php`](integrations/php/exemple-claude.php) | `composer require anthropic-ai/sdk "guzzlehttp/guzzle:^7"` | `php exemple-claude.php` |
+
+Ce que le modèle reçoit, puis un extrait de ce que vous lisez :
+
+```
+Rédige un court e-mail à [PERSON_1] ([EMAIL_1], [PHONE_1]) pour lui confirmer son
+rendez-vous de jeudi à 14 h à [LOC_1]. Signe : [PERSON_2], cabinet [PERSON_3].
+
+Bonjour Marie Dupont,
+Je vous confirme votre rendez-vous jeudi à 14 h à Lyon. […]
+```
+
+L'appel lui-même, qui prend la place de la fonction simulée plus haut :
+
+<details>
+<summary>Python</summary>
+
+```python
+def appeler_claude(texte: str) -> str:
+    """Envoie le texte MASQUÉ à Claude et rend sa réponse."""
+    reponse = claude.beta.messages.create(
+        model="claude-opus-5-5",
+        max_tokens=16000,
+        system=CONSIGNE,
+        messages=[{"role": "user", "content": texte}],
+        # Si Claude décline à tort une demande, un autre modèle prend le relais.
+        betas=["server-side-fallback-2026-07-01"],
+        fallbacks="default",
+    )
+    if reponse.stop_reason == "refusal":
+        raise RuntimeError("Claude a refusé de répondre à cette demande.")
+    if reponse.stop_reason == "max_tokens":
+        raise RuntimeError("Réponse coupée : augmentez max_tokens.")
+    return "".join(bloc.text for bloc in reponse.content if bloc.type == "text")
+```
+
+</details>
+
+<details>
+<summary>JavaScript</summary>
+
+```javascript
+async function appelerClaude(texte) {
+  const reponse = await claude.beta.messages.create({
+    model: 'claude-opus-5-5',
+    max_tokens: 16000,
+    system: CONSIGNE,
+    messages: [{ role: 'user', content: texte }],
+    // Si Claude décline à tort une demande, un autre modèle prend le relais.
+    betas: ['server-side-fallback-2026-07-01'],
+    fallbacks: 'default',
+  });
+  if (reponse.stop_reason === 'refusal') {
+    throw new Error('Claude a refusé de répondre à cette demande.');
+  }
+  if (reponse.stop_reason === 'max_tokens') {
+    throw new Error('Réponse coupée : augmentez max_tokens.');
+  }
+  return reponse.content
+    .filter((bloc) => bloc.type === 'text')
+    .map((bloc) => bloc.text)
+    .join('');
+}
+```
+
+</details>
+
+<details>
+<summary>PHP</summary>
+
+```php
+function appelerClaude(Client $claude, string $texte): string
+{
+    $reponse = $claude->beta->messages->create(
+        model: 'claude-opus-5-5',
+        maxTokens: 16000,
+        system: CONSIGNE,
+        messages: [['role' => 'user', 'content' => $texte]],
+        // Si Claude décline à tort une demande, un autre modèle prend le relais.
+        betas: ['server-side-fallback-2026-07-01'],
+        fallbacks: 'default',
+    );
+    if ($reponse->stopReason === 'refusal') {
+        throw new RuntimeException('Claude a refusé de répondre à cette demande.');
+    }
+    if ($reponse->stopReason === 'max_tokens') {
+        throw new RuntimeException('Réponse coupée : augmentez maxTokens.');
+    }
+    $sortie = '';
+    foreach ($reponse->content as $bloc) {
+        if ($bloc->type === 'text') {
+            $sortie .= $bloc->text;
+        }
+    }
+
+    return $sortie;
+}
+```
+
+</details>
+
+Les trois programmes ajoutent deux protections, à garder quel que soit le modèle :
+
+- **Une consigne** demande au modèle de recopier les jetons tels quels et de ne
+  pas en inventer.
+- **Un filtre** remplace par `[inconnu]` tout jeton que vous n'avez pas envoyé.
+  Un numéro inventé peut exister dans le coffre : sans ce filtre, la restitution
+  afficherait le nom de quelqu'un d'autre.
+
 ### Options et erreurs
 
 Les trois clients offrent les mêmes options :
