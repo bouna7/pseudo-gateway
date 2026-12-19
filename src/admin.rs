@@ -311,7 +311,9 @@ pub async fn create_invitation(
     let base = crate::app::origine_demandee(&headers)
         .or_else(|| st.public_base_url.as_deref().map(str::to_string))
         .unwrap_or_default();
-    tracing::info!(code = %invitation.code, max_uses = invitation.max_uses, "invitation créée");
+    // Le code ouvre une inscription : seul son début va aux journaux.
+    let debut: String = invitation.code.chars().take(8).collect();
+    tracing::info!(code = %format!("{debut}…"), max_uses = invitation.max_uses, "invitation créée");
     let link = format!("{base}/signup?invite={}", invitation.code);
     Ok((
         StatusCode::CREATED,

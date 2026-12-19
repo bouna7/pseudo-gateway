@@ -109,6 +109,30 @@ pub fn origine_demandee(headers: &axum::http::HeaderMap) -> Option<String> {
     Some(format!("{schema}://{hote}"))
 }
 
+/// En-têtes de protection posés sur toute réponse qui ne les porte pas déjà.
+///
+/// La console `/admin/ui` reçoit la clé d'administration : `X-Frame-Options`
+/// interdit de l'afficher dans le cadre d'un autre site pour y piéger des
+/// clics. `Referrer-Policy` évite qu'un lien d'invitation (`?invite=…`) parte
+/// vers un site tiers dans l'en-tête `Referer`.
+async fn en_tetes_de_securite(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let mut reponse = next.run(req).await;
+    for (nom, valeur) in [
+        ("x-content-type-options", "nosniff"),
+        ("x-frame-options", "DENY"),
+        ("referrer-policy", "no-referrer"),
+    ] {
+        reponse
+            .headers_mut()
+            .entry(HeaderName::from_static(nom))
+            .or_insert(HeaderValue::from_static(valeur));
+    }
+    reponse
+}
+
 fn cors_layer(origins: &[String]) -> CorsLayer {
     let layer = CorsLayer::new()
         .allow_methods([
@@ -336,6 +360,7 @@ pub fn router(state: AppState, cfg: &HttpConfig) -> Router {
             ));
         app = app.merge(proxy);
     }
+    app = app.layer(axum::middleware::from_fn(en_tetes_de_securite));
     if let Some(origins) = &cfg.cors_origins {
         // En dernier = couche la plus externe : répond aux pré-requêtes OPTIONS
         // avant l'authentification.

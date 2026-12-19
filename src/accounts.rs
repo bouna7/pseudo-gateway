@@ -617,8 +617,10 @@ impl Accounts {
             return Ok(false);
         }
         // Durée de vie du compteur : jusqu'à l'expiration, sinon large.
+        // Sans date de fin, le compteur ne doit jamais s'effacer : à 365 jours,
+        // une invitation à usage unique redevenait utilisable un an plus tard.
         let ttl = if invitation.expires_at == 0 {
-            365 * 86_400
+            100 * 365 * 86_400
         } else {
             invitation.expires_at.saturating_sub(maintenant) + 60
         };

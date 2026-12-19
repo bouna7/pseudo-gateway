@@ -48,15 +48,24 @@ pub struct Keyring {
     current_id: u32,
     ciphers: HashMap<u32, Cipher>,
     index_key: [u8; 32],
+    /// Clé tirée au hasard faute de configuration : perdue à l'arrêt.
+    ephemere: bool,
 }
 
 impl Keyring {
+    /// `true` si aucune clé n'était configurée : ce trousseau ne survivra pas
+    /// au redémarrage, et rien de ce qu'il chiffre ne sera relisible ensuite.
+    pub fn est_ephemere(&self) -> bool {
+        self.ephemere
+    }
+
     /// Construit un trousseau explicite (utilisé par les fournisseurs de clés).
     pub fn new(ciphers: HashMap<u32, Cipher>, current_id: u32, index_key: [u8; 32]) -> Self {
         Keyring {
             current_id,
             ciphers,
             index_key,
+            ephemere: false,
         }
     }
 
@@ -69,6 +78,7 @@ impl Keyring {
             current_id: 1,
             ciphers,
             index_key: derive_index_key(master),
+            ephemere: false,
         }
     }
 
@@ -234,7 +244,9 @@ fn load_from_env() -> Result<Keyring, KeyError> {
             use rand::RngCore;
             let mut k = [0u8; 32];
             rand::rngs::OsRng.fill_bytes(&mut k);
-            Ok(Keyring::from_master(&k))
+            let mut trousseau = Keyring::from_master(&k);
+            trousseau.ephemere = true;
+            Ok(trousseau)
         }
     }
 }

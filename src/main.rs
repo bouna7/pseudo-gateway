@@ -100,6 +100,31 @@ fn auth_guard(
     )
 }
 
+/// Une clé éphémère sur un coffre persistant, c'est une perte de données à
+/// retardement : tout ce qui est masqué aujourd'hui devient illisible au
+/// prochain redémarrage, sans qu'aucune erreur ne l'annonce.
+fn coffre_guard(redis: bool, cle_ephemere: bool, allow_insecure: bool) -> Result<(), &'static str> {
+    if redis && cle_ephemere && !allow_insecure {
+        return Err(
+            "coffre Redis sans clé de chiffrement : chaque redémarrage tirerait une \
+             nouvelle clé et rendrait illisibles les données déjà masquées. \
+             Définissez PSEUDO_KEY_1 (pseudo-gateway gen-keys en génère une).",
+        );
+    }
+    Ok(())
+}
+
+/// Adresse d'un service sans son mot de passe, pour les journaux.
+fn sans_mot_de_passe(url: &str) -> String {
+    match url.split_once("://") {
+        Some((schema, reste)) => match reste.rsplit_once('@') {
+            Some((_, hote)) => format!("{schema}://***@{hote}"),
+            None => url.to_string(),
+        },
+        None => url.to_string(),
+    }
+}
+
 fn fail(msg: &str, err: impl std::fmt::Display) -> ! {
     tracing::error!(error = %err, "{msg} — arrêt");
     std::process::exit(1);
@@ -243,7 +268,9 @@ const HORS_COMPOSE: &[&str] = &["ALLOW_INSECURE", "BIND_ADDR", "PORT"];
 
 #[cfg(test)]
 mod tests {
-    use super::{auth_guard, secrets_neufs, HORS_COMPOSE, OPTIONS};
+    use super::{
+        auth_guard, coffre_guard, sans_mot_de_passe, secrets_neufs, HORS_COMPOSE, OPTIONS,
+    };
 
     /// Qui vient d'installer la passerelle cherche « sa clé pgw_ » dans le
     /// `.env` : elle doit y être, sans compte à créer ni console à ouvrir.
@@ -319,6 +346,21 @@ mod tests {
     }
 
     #[test]
+    fn refuse_un_coffre_persistant_sans_cle_de_chiffrement() {
+        assert!(coffre_guard(true, true, false).is_err());
+        assert!(coffre_guard(true, false, false).is_ok());
+        assert!(coffre_guard(false, true, false).is_ok());
+        assert!(coffre_guard(true, true, true).is_ok());
+    }
+
+    #[test]
+    fn le_mot_de_passe_de_redis_n_atteint_pas_les_journaux() {
+        assert_eq!(sans_mot_de_passe("redis://:secret@redis:6379/0"), "redis://***@redis:6379/0");
+        assert_eq!(sans_mot_de_passe("rediss://u:p@ss@h:1"), "rediss://***@h:1");
+        assert_eq!(sans_mot_de_passe("redis://redis:6379"), "redis://redis:6379");
+    }
+
+    #[test]
     fn refuse_de_demarrer_sans_cle() {
         // Une clé suffit : interne, ou admin (API publique).
         assert_eq!(auth_guard(true, false, false), Ok(false));
@@ -354,6 +396,13 @@ async fn main() {
         .load()
         .await
         .unwrap_or_else(|e| fail("chargement des clés impossible", e));
+    if let Err(msg) = coffre_guard(
+        env_opt("VAULT_STORE").as_deref() == Some("redis"),
+        keyring.est_ephemere(),
+        env_flag("ALLOW_INSECURE"),
+    ) {
+        fail("démarrage refusé", msg);
+    }
 
     // Choix du backend : VAULT_STORE=redis pour la persistance, sinon mémoire.
     // Les comptes de l'API publique suivent le même backend.
@@ -368,7 +417,7 @@ async fn main() {
                 let accts = RedisAccountStore::connect(&url)
                     .await
                     .unwrap_or_else(|e| fail("connexion Redis impossible", e));
-                tracing::info!(%url, "coffre Redis connecté (persistant)");
+                tracing::info!(url = %sans_mot_de_passe(&url), "coffre Redis connecté (persistant)");
                 (Arc::new(vault), Arc::new(accts))
             }
             _ => {

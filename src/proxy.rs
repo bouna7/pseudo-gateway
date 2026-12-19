@@ -154,6 +154,11 @@ static CLIENT: Lazy<reqwest::Client> = Lazy::new(|| {
         .no_gzip()
         .no_brotli()
         .no_deflate()
+        // Une redirection n'est jamais suivie : sa destination échapperait à
+        // la liste d'hôtes. Une cible autorisée qui répondait « 302 vers
+        // http://169.254.169.254/ » y envoyait la passerelle (mesuré le
+        // 19/12/2026). Le 3xx est rendu tel quel à l'appelant.
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .unwrap_or_else(|_| reqwest::Client::new())
 });
@@ -198,6 +203,88 @@ fn hote_autorise(hote: &str, liste: &[String]) -> bool {
     })
 }
 
+/// La seule forme admise pour l'hôte cible : `nom-ou-adresse[:port]`, ou une
+/// adresse IPv6 entre crochets.
+///
+/// # Pourquoi
+///
+/// L'hôte est recopié dans l'URL de l'appel sortant. Avec
+/// `/proxy/localhost:1@169.254.169.254/…`, le contrôle lisait « localhost »
+/// — tout ce qui précède le premier « : » — alors que le client HTTP lisait
+/// `localhost:1` comme un identifiant et joignait `169.254.169.254`. N'importe
+/// quel détenteur d'une clé de compte atteignait ainsi le réseau interne de
+/// l'hébergeur et le service de métadonnées du cloud (mesuré le 19/12/2026).
+/// Aucun caractère capable de déplacer l'hôte (`@`, `\`, `#`, `?`, `%`,
+/// espace) n'est donc accepté.
+fn hote_bien_forme(hote: &str) -> bool {
+    let port_valide = |p: &str| p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u16>().is_ok();
+    if let Some(reste) = hote.strip_prefix('[') {
+        let Some((adresse, suite)) = reste.split_once(']') else {
+            return false;
+        };
+        return adresse.parse::<std::net::Ipv6Addr>().is_ok()
+            && (suite.is_empty() || suite.strip_prefix(':').is_some_and(port_valide));
+    }
+    let (nom, port) = match hote.split_once(':') {
+        Some((nom, port)) => (nom, Some(port)),
+        None => (hote, None),
+    };
+    !nom.is_empty()
+        && nom.len() <= 253
+        && nom.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+        && !nom.starts_with(['.', '-'])
+        && !nom.ends_with(['.', '-'])
+        && port.is_none_or(port_valide)
+}
+
+/// L'URL de l'appel sortant, ou le refus.
+///
+/// Le dernier contrôle porte sur l'hôte **tel que le client HTTP le lira** :
+/// une écriture que l'analyse d'URL transforme (`2130706433` devient
+/// `127.0.0.1`) ne passe pas, même si sa forme brute était acceptable.
+fn url_cible(
+    hote: &str,
+    chemin: &str,
+    query: Option<&str>,
+    autorises: &[String],
+) -> Result<reqwest::Url, AppError> {
+    if !hote_bien_forme(hote) {
+        return Err(AppError::BadRequest(
+            "hôte cible mal formé : la forme attendue est /proxy/<hôte>[:port]/<chemin>, \
+             où l'hôte est un nom de domaine ou une adresse"
+                .into(),
+        ));
+    }
+    let refus = || {
+        AppError::Forbidden(format!(
+            "hôte « {hote} » non autorisé par cette passerelle : demandez à \
+             l'exploitant de l'ajouter à PROXY_ALLOWED_HOSTS"
+        ))
+    };
+    if !hote_autorise(hote, autorises) {
+        return Err(refus());
+    }
+    let brute = format!(
+        "{}://{hote}/{chemin}{}",
+        schema(hote),
+        match query {
+            Some(q) if !q.is_empty() => format!("?{q}"),
+            _ => String::new(),
+        }
+    );
+    let url = reqwest::Url::parse(&brute)
+        .map_err(|_| AppError::BadRequest("adresse cible illisible".into()))?;
+    let reel = url.host_str().unwrap_or("");
+    let reel = reel.trim_start_matches('[').trim_end_matches(']');
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || !reel.eq_ignore_ascii_case(hote_nu(hote))
+    {
+        return Err(refus());
+    }
+    Ok(url)
+}
+
 /// Hôte débarrassé de son port, et des crochets d'une adresse IPv6.
 ///
 /// Découper bêtement sur le premier « : » transformait `[::1]` en `[`, qui ne
@@ -222,12 +309,28 @@ fn adresse_interne(hote: &str) -> bool {
     if hote == "localhost" || hote.ends_with(".localhost") {
         return true;
     }
+    // Boucle locale, réseaux privés, lien local (dont les métadonnées des
+    // clouds, 169.254.169.254), « ce réseau » (0.0.0.0/8) et l'espace partagé
+    // des opérateurs (100.64.0.0/10).
+    let v4_interne = |v4: std::net::Ipv4Addr| {
+        let o = v4.octets();
+        v4.is_loopback()
+            || v4.is_private()
+            || v4.is_link_local()
+            || v4.is_broadcast()
+            || o[0] == 0
+            || (o[0] == 100 && (o[1] & 0xc0) == 64)
+    };
     match hote.parse::<std::net::IpAddr>() {
-        Ok(std::net::IpAddr::V4(v4)) => {
-            v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified()
-        }
+        Ok(std::net::IpAddr::V4(v4)) => v4_interne(v4),
         Ok(std::net::IpAddr::V6(v6)) => {
-            v6.is_loopback() || v6.is_unspecified() || (v6.segments()[0] & 0xfe00) == 0xfc00
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || (v6.segments()[0] & 0xfe00) == 0xfc00
+                // Lien local IPv6.
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+                // Une adresse IPv4 habillée en IPv6 : `::ffff:169.254.169.254`.
+                || v6.to_ipv4_mapped().is_some_and(v4_interne)
         }
         Err(_) => false,
     }
@@ -579,12 +682,7 @@ pub async fn relayer(
                 .into(),
         ));
     }
-    if !hote_autorise(hote, autorises) {
-        return Err(AppError::Forbidden(format!(
-            "hôte « {hote} » non autorisé par cette passerelle : demandez à \
-             l'exploitant de l'ajouter à PROXY_ALLOWED_HOSTS"
-        )));
-    }
+    let url = url_cible(hote, chemin, query.as_deref(), autorises)?;
 
     let tenant = principal.tenant(
         headers
@@ -601,14 +699,6 @@ pub async fn relayer(
         .to_string();
     let corps_masque = masquer_corps(&st, &tenant, &content_type, &corps).await?;
 
-    let url = format!(
-        "{}://{hote}/{chemin}{}",
-        schema(hote),
-        match &query {
-            Some(q) if !q.is_empty() => format!("?{q}"),
-            _ => String::new(),
-        }
-    );
     let mut relayees = HeaderMap::new();
     for (nom, valeur) in headers.iter() {
         if !non_relaye(nom.as_str()) {
@@ -618,20 +708,23 @@ pub async fn relayer(
 
     tracing::info!(%tenant, %method, %hote, "relais proxy");
     let reponse = CLIENT
-        .request(method, &url)
+        .request(method, url)
         .headers(relayees)
         .timeout(st.proxy_timeout)
         .body(corps_masque)
         .send()
         .await
         .map_err(|e| {
+            // Ni la requête ni l'URL complète : certains fournisseurs y
+            // portent la clé (`?key=…`), qui finirait dans les journaux.
             AppError::Upstream(format!(
-                "{} ({url})",
+                "{} ({}://{hote}/{chemin})",
                 if e.is_timeout() {
                     "délai dépassé".to_string()
                 } else {
-                    e.to_string()
-                }
+                    e.without_url().to_string()
+                },
+                schema(hote),
             ))
         })?;
 
@@ -757,6 +850,67 @@ mod tests {
                 "{interne} ne doit pas être joignable même en mode ouvert"
             );
         }
+    }
+
+    /// Les deux failles du 19/12/2026 : un « @ » déplaçait l'hôte réellement
+    /// joint, et la liste d'hôtes ne voyait que ce qui le précédait.
+    #[test]
+    fn l_hote_ne_peut_pas_etre_deplace() {
+        let defaut = hotes_autorises(None).unwrap();
+        for piege in [
+            "localhost:1@169.254.169.254",
+            "api.openai.com:443@attaquant.fr",
+            "api.openai.com@attaquant.fr",
+            "attaquant.fr#api.openai.com",
+            "api.openai.com\\@attaquant.fr",
+            "api.openai.com%2f@attaquant.fr",
+            "api.openai.com ",
+            "api.openai.com.",
+            "localhost:",
+            "localhost:99999",
+            "localhost:80:80",
+            "[::1",
+            "[::1]x",
+            "",
+        ] {
+            assert!(!hote_bien_forme(piege), "« {piege} » doit être refusé");
+            assert!(url_cible(piege, "v1", None, &defaut).is_err(), "« {piege} »");
+        }
+        for (hote, attendu) in [
+            ("api.openai.com", "https://api.openai.com/v1/chat?a=1"),
+            ("API.OpenAI.com:443", "https://api.openai.com/v1/chat?a=1"),
+            ("localhost:11434", "http://localhost:11434/v1/chat?a=1"),
+            ("127.0.0.1:8080", "http://127.0.0.1:8080/v1/chat?a=1"),
+        ] {
+            let url = url_cible(hote, "v1/chat", Some("a=1"), &defaut).unwrap();
+            assert_eq!(url.as_str(), attendu);
+        }
+        // Rien dans le chemin ne déplace l'hôte.
+        let url = url_cible("api.openai.com", "x@attaquant.fr/y", None, &defaut).unwrap();
+        assert_eq!(url.host_str(), Some("api.openai.com"));
+    }
+
+    /// En mode ouvert, les écritures détournées d'une adresse interne sont
+    /// refusées comme l'adresse elle-même.
+    #[test]
+    fn les_adresses_internes_deguisees_restent_refusees() {
+        let ouvert = hotes_autorises(Some("*")).unwrap();
+        for interne in [
+            "[::ffff:169.254.169.254]",
+            "[::ffff:127.0.0.1]:8080",
+            "[fe80::1]",
+            "100.64.0.1",
+            "0.1.2.3",
+            "255.255.255.255",
+            // Formes que l'analyse d'URL ramène à 127.0.0.1.
+            "2130706433",
+            "0x7f.0.0.1",
+            "127.1",
+        ] {
+            assert!(url_cible(interne, "", None, &ouvert).is_err(), "« {interne} »");
+        }
+        assert!(url_cible("exemple.fr", "", None, &ouvert).is_ok());
+        assert!(url_cible("8.8.8.8", "", None, &ouvert).is_ok());
     }
 
     /// La boucle locale reste joignable si l'exploitant l'a demandée : un modèle
