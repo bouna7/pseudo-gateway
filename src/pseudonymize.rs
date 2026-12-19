@@ -75,12 +75,34 @@ fn saut_de_ligne() -> String {
 /// suivante (« BIC », « LE CLIENT ») serait pris pour la fin du numéro. Les
 /// jetons ne changent pas : téléphone et IBAN sont indexés sur leurs seuls
 /// caractères alphanumériques.
+///
+/// **Tirets, points, barres, indicatif.** Mesuré le 19/12/2026 : le NIR
+/// « 2-85-07-75-123-456-78 », les téléphones « 06-23-45-67-89 »,
+/// « 06/23/45/67/89 », « 0033 6… » et « +33 (0)6… » partaient en clair. Dans un
+/// téléphone, tirets et barres doivent séparer TOUS les groupes : mêlés aux
+/// espaces, ils feraient de « 01/08/2026 12:30 » un numéro.
+///
+/// Ces regex ne s'emploient qu'à travers [`donnees_strictes`], qui borne
+/// l'IBAN et écarte les dates.
 static PATTERNS: Lazy<Vec<(&'static str, Regex)>> = Lazy::new(|| {
     let saut = saut_de_ligne();
-    // NIR : jusqu'à deux espaces, puis au plus un saut de ligne.
-    let sep_nir = format!(r"{BLANC}{{0,2}}(?:\r?\n{BLANC}{{0,2}})?");
+    // NIR : jusqu'à deux espaces, puis au plus un saut de ligne, un tiret, un
+    // point ou une barre.
+    let sep_nir = format!(r"{BLANC}{{0,2}}(?:(?:\r?\n|[-.\u{{2011}}/]){BLANC}{{0,2}})?");
     // Téléphone : une espace ou un point, ou un saut de ligne.
     let sep_tel = format!(r"(?:[.\u{{a0}}\u{{202f}} ]|{saut})?");
+    // Indicatif français : « +33 » ou « 0033 », suivi ou non de « (0) ».
+    let telephone = {
+        let souple = format!(
+            r"(?:(?:\+|\b00)33{sep_tel}(?:\(0\){sep_tel})?|0)[1-9](?:{sep_tel}\d{{2}}){{4}}"
+        );
+        let uniforme = |sep: &str| {
+            format!(
+                r"(?:(?:\+|\b00)33[ {sep}]?(?:\(0\)[ {sep}]?)?|\b0)[1-9](?:[{sep}]\d{{2}}){{4}}\b"
+            )
+        };
+        [souple, uniforme(r"\-\u{2011}"), uniforme("/")].join("|")
+    };
     // IBAN : un groupe de 2 à 4 caractères ; après un saut de ligne, il doit
     // contenir un chiffre (énuméré : le moteur n'a pas d'anticipation).
     let groupe_chiffre = r"(?:\d[A-Z0-9]{1,3}|[A-Z]\d[A-Z0-9]{0,2}|[A-Z]{2}\d[A-Z0-9]?|[A-Z]{3}\d)";
@@ -102,19 +124,85 @@ static PATTERNS: Lazy<Vec<(&'static str, Regex)>> = Lazy::new(|| {
         ("CARD", Regex::new(r"\b\d{4}[ -]?\d{4}[ -]?\d{4}[ -]?\d{4}\b").unwrap()),
         (
             "PHONE",
-            Regex::new(&format!(r"(?:\+33{sep_tel}|0)[1-9](?:{sep_tel}\d{{2}}){{4}}")).unwrap(),
+            Regex::new(&telephone).unwrap(),
         ),
     ]
 });
+
+/// Longueur d'un IBAN selon son pays (ISO 13616), pour les pays SEPA.
+const LONGUEURS_IBAN: &[(&str, usize)] = &[
+    ("AD", 24), ("AT", 20), ("BE", 16), ("BG", 22), ("CH", 21), ("CY", 28), ("CZ", 24),
+    ("DE", 22), ("DK", 18), ("EE", 20), ("ES", 24), ("FI", 18), ("FR", 27), ("GB", 22),
+    ("GI", 23), ("GR", 27), ("HR", 21), ("HU", 28), ("IE", 22), ("IS", 26), ("IT", 27),
+    ("LI", 21), ("LT", 20), ("LU", 20), ("LV", 21), ("MC", 27), ("MT", 31), ("NL", 18),
+    ("NO", 15), ("PL", 28), ("PT", 25), ("RO", 24), ("SE", 24), ("SI", 19), ("SK", 24),
+    ("SM", 27), ("VA", 22),
+];
+
+/// Nombre d'octets de `valeur` qui appartiennent vraiment à l'IBAN.
+///
+/// La regex ne connaît pas la longueur : dans « …7890 189⏎06 23 45 67 89 »,
+/// elle prenait « 06 » pour un dernier groupe. L'IBAN changeait de jeton selon
+/// ce qui le suivait et, pire, le téléphone ainsi amputé n'était plus reconnu :
+/// « 23 45 67 89 » partait en clair (mesuré le 19/12/2026).
+fn longueur_utile_iban(valeur: &str) -> usize {
+    let Some((_, attendue)) = LONGUEURS_IBAN.iter().find(|(pays, _)| valeur.starts_with(pays))
+    else {
+        return valeur.len();
+    };
+    valeur
+        .char_indices()
+        .filter(|(_, c)| c.is_ascii_alphanumeric())
+        .nth(attendue - 1)
+        .map_or(valeur.len(), |(i, c)| i + c.len_utf8())
+}
+
+/// Si ce que la regex a pris pour un téléphone est une date suivie d'un nombre
+/// (« 01.08.2026 12:30 », « 21.08.2026 06 23… »), la longueur de la date.
+///
+/// Un téléphone ne s'écrit jamais avec quatre chiffres d'affilée au milieu de
+/// groupes séparés : c'est l'année.
+fn longueur_de_date(avant: &str, valeur: &str) -> Option<usize> {
+    static DATE: Lazy<Regex> =
+        Lazy::new(|| Regex::new(r"^(\d{2}[. ]\d{2}[. ](?:19|20)\d{2})[^\d]").unwrap());
+    static MOIS_ANNEE: Lazy<Regex> =
+        Lazy::new(|| Regex::new(r"^(\d{2}[. ](?:19|20)\d{2})[^\d]").unwrap());
+    static JOUR: Lazy<Regex> = Lazy::new(|| Regex::new(r"\d[. ]$").unwrap());
+    DATE.captures(valeur)
+        .or_else(|| MOIS_ANNEE.captures(valeur).filter(|_| JOUR.is_match(avant)))
+        .and_then(|c| c.get(1))
+        .map(|m| m.end())
+}
+
+/// Les données à format strict de `text` : type, début, fin (octets).
+fn donnees_strictes(text: &str) -> Vec<(&'static str, usize, usize)> {
+    let mut out = Vec::new();
+    for (typ, rx) in PATTERNS.iter() {
+        let mut pos = 0;
+        while let Some(m) = rx.find_at(text, pos) {
+            if *typ == "PHONE" {
+                if let Some(n) = longueur_de_date(&text[..m.start()], m.as_str()) {
+                    // On reprend juste après la date : un vrai numéro peut suivre.
+                    pos = m.start() + n;
+                    continue;
+                }
+            }
+            let fin = match *typ {
+                "IBAN" => m.start() + longueur_utile_iban(m.as_str()),
+                _ => m.end(),
+            };
+            out.push((*typ, m.start(), fin));
+            pos = fin;
+        }
+    }
+    out
+}
 
 /// Plages d'octets des données à format strict (NIR, e-mail, IBAN, carte,
 /// téléphone) : celles que les regex masquent quoi que dise le NER. Voir
 /// `ner::effacer_formats_stricts`, qui les retire du texte lu par le modèle.
 pub fn plages_strictes(text: &str) -> Vec<(usize, usize)> {
-    PATTERNS
-        .iter()
-        .flat_map(|(_, rx)| rx.find_iter(text).map(|m| (m.start(), m.end())))
-        .collect()
+    donnees_strictes(text).into_iter().map(|(_, debut, fin)| (debut, fin)).collect()
 }
 
 /// Reconnaît un jeton `[TYPE_N]` lors du dé-jetonnage.
@@ -405,16 +493,14 @@ impl Vault {
                 });
             }
         }
-        for (typ, rx) in PATTERNS.iter() {
-            for m in rx.find_iter(text) {
-                hits.push(Hit {
-                    start: m.start(),
-                    end: m.end(),
-                    typ: (*typ).to_string(),
-                    value: m.as_str().to_string(),
-                    strict: true,
-                });
-            }
+        for (typ, start, end) in donnees_strictes(text) {
+            hits.push(Hit {
+                start,
+                end,
+                typ: typ.to_string(),
+                value: text[start..end].to_string(),
+                strict: true,
+            });
         }
 
         // 1 bis) Adresses postales. Le NER étiquette la voie mais jamais le
@@ -725,6 +811,73 @@ mod tests {
         }
     }
 
+    /// Mesuré le 19/12/2026 : ces écritures partaient en clair, ou recevaient
+    /// un autre jeton que « 06… ». Un numéro n'a qu'un jeton.
+    #[tokio::test]
+    async fn un_telephone_a_un_seul_jeton_quelle_que_soit_son_ecriture() {
+        let v = vault();
+        for ecrit in [
+            "06 23 45 67 89",
+            "06-23-45-67-89",
+            "06/23/45/67/89",
+            "06.23.45.67.89",
+            "+33 6 23 45 67 89",
+            "+33-6-23-45-67-89",
+            "+33 6-23-45-67-89",
+            "0033 6 23 45 67 89",
+            "0033623456789",
+            "+33 (0)6 23 45 67 89",
+            "+33(0)623456789",
+        ] {
+            let (m, _) = v.pseudonymize("t1", &format!("tel {ecrit}, merci"), &[]).await.unwrap();
+            assert_eq!(m, "tel [PHONE_1], merci", "« {ecrit} »");
+        }
+    }
+
+    /// Une date suivie d'une heure n'est pas un téléphone, et n'empêche pas de
+    /// voir celui qui la suit.
+    #[tokio::test]
+    async fn une_date_n_est_pas_un_telephone() {
+        let v = vault();
+        for texte in [
+            "le 01.08.2026 12:30",
+            "le 01/08/2026 12:30",
+            "le 01-08-2026 12:30",
+            "le 01 08 2026 12:30",
+            "réf 3f2a-0123-4567-89ab",
+        ] {
+            let (m, _) = v.pseudonymize("t1", texte, &[]).await.unwrap();
+            assert_eq!(m, texte);
+        }
+        for date in ["01.08.2026", "21.08.2026", "21/08/2026"] {
+            let texte = format!("le {date} 06 23 45 67 89");
+            let (m, _) = v.pseudonymize("t1", &texte, &[]).await.unwrap();
+            assert_eq!(m, format!("le {date} [PHONE_1]"));
+        }
+    }
+
+    /// L'IBAN s'arrête à la longueur de son pays : le nombre qui le suit reste
+    /// lisible, et le téléphone qui le suit reste masqué en entier.
+    #[tokio::test]
+    async fn un_iban_n_avale_pas_le_nombre_qui_le_suit() {
+        let v = vault();
+        let iban = "FR76 3000 6000 0112 3456 7890 189";
+        for (suite, attendu) in [
+            ("\n06 23 45 67 89", "\n[PHONE_1]"),
+            (" 06 23 45 67 89", " [PHONE_1]"),
+            ("\n2026 est une bonne année", "\n2026 est une bonne année"),
+            ("", ""),
+        ] {
+            let (m, _) = v.pseudonymize("t1", &format!("IBAN {iban}{suite}"), &[]).await.unwrap();
+            assert_eq!(m, format!("IBAN [IBAN_1]{attendu}"));
+        }
+        let (m, _) = v
+            .pseudonymize("t1", "DE89 3704 0044 0532 0130 00\n12 exemplaires", &[])
+            .await
+            .unwrap();
+        assert_eq!(m, "[IBAN_2]\n12 exemplaires");
+    }
+
     /// Même repli de PDF que pour le NIR (18/12/2026) : un téléphone ou un IBAN
     /// coupé en fin de ligne reste masqué, sous le jeton de la forme d'un tenant.
     #[tokio::test]
@@ -740,10 +893,9 @@ mod tests {
         }
         let (m, _) = v.pseudonymize("t1", "tel 06 23 45 67 89 merci", &[]).await.unwrap();
         assert_eq!(m, "tel [PHONE_1] merci");
-        // « +33 » replié : masqué aussi (son jeton est celui de « +33 6… »,
-        // distinct de « 06… », comme sur une seule ligne).
+        // « +33 » replié : masqué aussi, sous le jeton de « 06… ».
         let (m, _) = v.pseudonymize("t1", "tel +33\n6 23 45 67 89 merci", &[]).await.unwrap();
-        assert_eq!(m, "tel [PHONE_2] merci");
+        assert_eq!(m, "tel [PHONE_1] merci");
 
         let iban = "FR76 3000 6000 0112 3456 7890 189";
         let (seul, _) = v.pseudonymize("t2", &format!("IBAN {iban}."), &[]).await.unwrap();
@@ -778,6 +930,9 @@ mod tests {
             "288064410908231",
             "2 88 06 44 109 082",
             "1 75 11 2A 388 210 54",
+            "2-88-06-44-109-082-31",
+            "2.88.06.44.109.082.31",
+            "2 88 06 44 109 082 - 31",
         ] {
             let (masque, _) = v.pseudonymize("t1", &format!("NIR : {ecrit}."), &[]).await.unwrap();
             assert!(

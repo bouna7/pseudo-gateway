@@ -198,6 +198,57 @@ pub fn est_dans_une_expression_figee(precedent: Option<&str>, value: &str) -> bo
     })
 }
 
+/// Étiquettes de champ, titres de rubrique et formules qu'un formulaire, un CV
+/// ou un courrier répète, en forme canonique. Comparées à la valeur ENTIÈRE, et
+/// non mot à mot : « Poste » seul est une étiquette, « La Banque Postale » reste
+/// une organisation.
+///
+/// Le modèle français en prend une bonne part pour des noms dès qu'elles
+/// ouvrent une ligne (relevé sur 120 étiquettes le 19/12/2026) : « Téléphone :
+/// [PHONE_1] » devenait « [ORG_2] : [PHONE_1] », et le modèle de langage ne
+/// savait plus ce qu'il lisait.
+///
+/// Absents à dessein, parce qu'ils nomment aussi des personnes : « Patient »,
+/// « Loyer », « Bien », « Marchand ».
+const ETIQUETTES: &[&str] = &[
+    // coordonnées et état civil
+    "nom", "prenom", "prenoms", "nom de famille", "nom d'usage", "nom de naissance", "adresse",
+    "adresse postale", "code", "code postal", "ville", "pays", "telephone", "telephone fixe", "tel",
+    "portable", "mobile", "fixe", "fax", "courriel", "e-mail", "email", "mail", "site", "site web",
+    "coordonnees", "coordonnees bancaires", "contact", "contacts", "siege", "siege social",
+    "centre", "nationalite", "nationalite francaise", "ne", "nee", "naissance",
+    "date de naissance", "lieu de naissance", "age", "sexe", "situation", "situation familiale",
+    "celibataire", "mariee", "identite", "identifiant", "securite sociale",
+    "numero de securite sociale",
+    // rôles
+    "profession", "poste", "fonction", "employeur", "salarie", "salariee", "salaire",
+    "collaborateur", "collaboratrice", "responsable", "directeur", "directrice", "gerant",
+    "gerante", "representant", "represente", "representee", "locataire", "bailleur",
+    "proprietaire", "vendeur", "acheteur", "acquereur", "prestataire", "emprunteur", "assure",
+    "assuree", "destinataire", "expediteur", "emetteur", "titulaire", "beneficiaire",
+    // rubriques
+    "dossier", "contrat", "convention", "annexe", "preambule", "resume", "competences",
+    "experience", "experiences", "formation", "formations", "langues", "loisirs", "profil",
+    "diplomes", "statut", "statuts", "regle", "reglee", "motif", "observations", "remarques",
+    "commentaire", "commentaires", "attestation", "certificat", "mandat", "bail",
+    "depot de garantie", "destination", "responsabilite",
+    // formules
+    "chere", "chers", "cheres", "cher client", "chere cliente", "bien cordialement",
+];
+
+/// Dit si `value` est, en entier, une étiquette ou un titre de rubrique.
+fn est_une_etiquette(value: &str) -> bool {
+    let valeur = normalize::base(value.trim_matches(|c: char| !c.is_alphanumeric()));
+    ETIQUETTE.contains(valeur.replace('\u{2019}', "'").as_str())
+}
+
+/// « Cher client » n'est pas le département du Cher : le mot n'est un lieu que
+/// derrière un article (« dans le Cher », « le département du Cher »).
+pub fn est_une_formule_d_appel(precedent: Option<&str>, value: &str) -> bool {
+    normalize::base(value) == "cher"
+        && !precedent.is_some_and(|p| matches!(normalize::base(p).as_str(), "le" | "du" | "au"))
+}
+
 fn ensemble(listes: &[&[&'static str]]) -> HashSet<&'static str> {
     listes.iter().flat_map(|l| l.iter().copied()).collect()
 }
@@ -209,6 +260,7 @@ static FACTURE_OU_NOM: Lazy<HashSet<&'static str>> =
     Lazy::new(|| ensemble(&[COMPTABLES_AUSSI_DES_NOMS]));
 static RAISON_SOCIALE: Lazy<HashSet<&'static str>> =
     Lazy::new(|| ensemble(&[FORMES_JURIDIQUES, MOTS_DE_RAISON_SOCIALE]));
+static ETIQUETTE: Lazy<HashSet<&'static str>> = Lazy::new(|| ensemble(&[ETIQUETTES]));
 static FORMES: Lazy<HashSet<&'static str>> = Lazy::new(|| ensemble(&[FORMES_JURIDIQUES]));
 static CODES: Lazy<HashSet<&'static str>> = Lazy::new(|| ensemble(&[DEVISES_ISO, ETATS]));
 static TITRES: Lazy<HashSet<&'static str>> = Lazy::new(|| ensemble(&[CIVILITES]));
@@ -288,6 +340,40 @@ pub fn sans_forme_juridique(value: &str) -> &str {
     }
     let avant = avant.trim_end_matches(|c: char| c == ',' || c.is_whitespace());
     if avant.is_empty() { value } else { avant }
+}
+
+/// Retire la forme juridique placée en tête, et les mots de liaison qui la
+/// suivent : « SARL Dupont » rend « Dupont », « SAS de Lyon » rend « Lyon »,
+/// « SARL du centre » ne laisse rien. `None` si la valeur ne commence pas par
+/// une forme juridique suivie d'autre chose.
+///
+/// Les formes de deux lettres sont ignorées : dans un titre en capitales,
+/// « SA FILLE » n'est pas une société.
+pub fn sans_forme_en_tete(value: &str) -> Option<&str> {
+    let (premier, suite) = value.trim_start().split_once(char::is_whitespace)?;
+    if premier.chars().count() < 3 || !est_une_forme_juridique_ecrite(premier) {
+        return None;
+    }
+    let mut reste = suite.trim_start();
+    while reste.chars().next().is_some_and(char::is_lowercase) {
+        reste = reste.split_once(char::is_whitespace).map_or("", |(_, r)| r.trim_start());
+    }
+    Some(reste)
+}
+
+/// Retire « Société » en tête d'un nom : « Société Atelier Morel » et « Atelier
+/// Morel » sont la même, et partagent leur jeton. Il doit rester au moins
+/// `mots_min` mots — « Société Générale » est un nom entier.
+pub fn sans_mot_societe(value: &str, mots_min: usize) -> &str {
+    match value.split_once(char::is_whitespace) {
+        Some((premier, reste))
+            if normalize::base(premier) == "societe"
+                && reste.split_whitespace().count() >= mots_min =>
+        {
+            reste.trim_start()
+        }
+        _ => value,
+    }
 }
 
 /// Dit si un mot est une civilité ou un titre. « M. » n'est reconnu qu'avec son
@@ -370,7 +456,9 @@ fn est_une_date(value: &str) -> bool {
 ///
 /// Une date (« 18 décembre 2026 ») n'est jamais un nom.
 pub fn est_faux_positif(typ: &str, value: &str) -> bool {
-    if value.chars().filter(|c| c.is_alphabetic()).count() < 2 || est_une_date(value) {
+    if value.chars().filter(|c| c.is_alphabetic()).count() < 2 || est_une_date(value)
+        || est_une_etiquette(value)
+    {
         return true;
     }
     mots(value).all(|mot| mot_ecarte(typ, mot))
@@ -503,6 +591,29 @@ mod tests {
         for valeur in ["Avril", "Mars", "Avril Dupont 2", "12 Martin"] {
             assert!(!est_faux_positif("PERSON", valeur), "« {valeur} »");
         }
+    }
+
+    /// Relevé du 19/12/2026 : l'étiquette entière est écartée, jamais le nom
+    /// qui en contient les mots.
+    #[test]
+    fn une_etiquette_de_formulaire_n_est_pas_un_nom() {
+        for valeur in ["Coordonnées", "Téléphone", "Courriel", "Siège", "Nom d’usage", "Code postal"] {
+            assert!(
+                est_faux_positif("LOC", valeur) && est_faux_positif("PERSON", valeur),
+                "« {valeur} »"
+            );
+        }
+        for (typ, valeur) in [
+            ("ORG", "La Banque Postale"),
+            ("ORG", "Centre Pompidou"),
+            ("PERSON", "Marie"),
+            ("PERSON", "Patient"),
+            ("PERSON", "Loyer"),
+        ] {
+            assert!(!est_faux_positif(typ, valeur), "« {valeur} »");
+        }
+        assert!(est_une_formule_d_appel(None, "Cher"));
+        assert!(!est_une_formule_d_appel(Some("le"), "Cher"));
     }
 
     /// Un sigle technique n'est ni une organisation ni — adouci en « Cdi » par

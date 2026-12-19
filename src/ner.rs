@@ -195,6 +195,8 @@ fn noms_en_capitales(original: &str, entities: &[PresidioEntity]) -> Vec<(String
         .filter_map(|e| char_slice(original, e.start, e.end))
         // Avant de compter les mots : « MADAME DUPONT » n'en fait qu'un de nom.
         .map(|v| exclusions::sans_civilite(&v).to_string())
+        // « SAS de Lyon » adouci en « Sas de Lyon » passait pour une personne.
+        .map(|v| exclusions::sans_forme_en_tete(&v).map(str::to_string).unwrap_or(v))
         .filter(|v| v.split_whitespace().count() >= 2)
         // « TOTAL TTC » adouci en « Total Ttc » a tout d'un prénom suivi d'un
         // nom : même filtre que la première passe.
@@ -265,6 +267,69 @@ fn lignes_vides(chars: &[char]) -> Vec<bool> {
     vides
 }
 
+/// Coupe `[debut, fin[` aux retours à la ligne qui séparent deux choses
+/// distinctes, et rend les morceaux sans espaces de bord.
+///
+/// # Pourquoi
+///
+/// Sous un nom, l'étiquette de la ligne suivante était happée : « Claire
+/// Martin⏎Adresse » sortait en une seule `PERSON` pour presque toutes les
+/// étiquettes essayées (mesuré le 19/12/2026). La personne recevait un jeton
+/// par formulaire, et le document perdait son étiquette.
+///
+/// # Où l'on coupe
+///
+/// Quand l'un des deux côtés est un mot qu'on ne masque pas, ou quand une
+/// personne a déjà ses deux mots. « Claire⏎Martin », replié par un PDF, reste
+/// d'un seul tenant.
+fn couper_aux_lignes(
+    chars: &[char],
+    typ: Option<&str>,
+    debut: usize,
+    fin: usize,
+) -> Vec<(usize, usize)> {
+    let mut lignes: Vec<(usize, usize)> = Vec::new();
+    let mut i = debut;
+    while i < fin {
+        let mut bout = i;
+        while bout < fin && chars[bout] != '\n' {
+            bout += 1;
+        }
+        let (mut d, mut f) = (i, bout);
+        while d < f && chars[d].is_whitespace() {
+            d += 1;
+        }
+        while f > d && chars[f - 1].is_whitespace() {
+            f -= 1;
+        }
+        if f > d {
+            lignes.push((d, f));
+        }
+        i = bout + 1;
+    }
+    let lu = |(d, f): (usize, usize)| chars[d..f].iter().collect::<String>();
+    let ecarte = |v: &str| {
+        typ.is_some_and(|t| exclusions::est_faux_positif(t, v))
+            || exclusions::est_dans_une_expression_figee(None, v)
+    };
+    let mut morceaux: Vec<(usize, usize)> = Vec::new();
+    for ligne in lignes {
+        let Some(precedent) = morceaux.last_mut() else {
+            morceaux.push(ligne);
+            continue;
+        };
+        let avant = lu(*precedent);
+        let complet = typ == Some("PERSON")
+            && exclusions::sans_civilite(&avant).split_whitespace().count() >= 2;
+        if complet || ecarte(&avant) || ecarte(&lu(ligne)) {
+            morceaux.push(ligne);
+        } else {
+            precedent.1 = ligne.1;
+        }
+    }
+    morceaux
+}
+
 /// Découpe chaque entité autour des lignes vides et des caractères effacés, et
 /// retire les espaces de bord de chaque morceau.
 ///
@@ -275,8 +340,8 @@ fn lignes_vides(chars: &[char]) -> Vec<bool> {
 /// `PERSON` et « Accord de confidentialité⏎⏎18 décembre 2026 » en
 /// `ORGANIZATION`. Coupés, les morceaux passent un à un devant
 /// [`exclusions::est_faux_positif`], et un vrai nom resté dans l'un d'eux est
-/// masqué. Un retour à la ligne simple ne coupe pas : un PDF replie volontiers
-/// « Claire⏎Martin ».
+/// masqué. Un retour à la ligne simple ne coupe que dans les cas de
+/// [`couper_aux_lignes`] : un PDF replie volontiers « Claire⏎Martin ».
 ///
 /// # Les caractères effacés
 ///
@@ -309,11 +374,11 @@ fn rogner(
             while bout > debut && chars[bout - 1].is_whitespace() {
                 bout -= 1;
             }
-            if bout > debut {
+            for (start, end) in couper_aux_lignes(&chars, map_type(&e.entity_type), debut, bout) {
                 sortie.push(PresidioEntity {
                     entity_type: e.entity_type.clone(),
-                    start: debut,
-                    end: bout,
+                    start,
+                    end,
                     score: e.score,
                 });
             }
@@ -442,7 +507,7 @@ pub fn to_terms(text: &str, entities: &[PresidioEntity]) -> Vec<(String, String)
     entities
         .iter()
         .filter_map(|e| {
-            let typ = map_type(&e.entity_type)?;
+            let mut typ = map_type(&e.entity_type)?;
             let start = if typ == "ORG" {
                 completer_raison_sociale(&chars, e.start, e.end)
             } else {
@@ -452,8 +517,19 @@ pub fn to_terms(text: &str, entities: &[PresidioEntity]) -> Vec<(String, String)
                 return None;
             }
             let mut value: String = chars[start..e.end].iter().collect();
+            // « SARL Dupont » rendu d'un bloc, souvent en lieu : le nom seul,
+            // et comme organisation. « SAS de Lyon » reste le lieu « Lyon ».
+            if let Some(reste) = exclusions::sans_forme_en_tete(&value) {
+                let colle = value.split_whitespace().nth(1) == reste.split_whitespace().next();
+                if typ == "LOC" && colle {
+                    typ = "ORG";
+                }
+                value = reste.to_string();
+            }
             if typ == "ORG" {
-                value = exclusions::sans_forme_juridique(&value).to_string();
+                let nom = exclusions::sans_forme_juridique(&value);
+                let mots_min = if nom.len() < value.len() { 1 } else { 2 };
+                value = exclusions::sans_mot_societe(nom, mots_min).to_string();
             }
             if typ == "PERSON" {
                 // « Madame Clara Lemoine » et « Clara Lemoine » doivent
@@ -466,7 +542,10 @@ pub fn to_terms(text: &str, entities: &[PresidioEntity]) -> Vec<(String, String)
             // « carte Vitale » : le mot n'est écarté que dans l'expression.
             let precedent = mot_precedent(&chars, start)
                 .map(|d| chars[d..start - 1].iter().collect::<String>());
-            if exclusions::est_dans_une_expression_figee(precedent.as_deref(), &value) {
+            if exclusions::est_dans_une_expression_figee(precedent.as_deref(), &value)
+                || (typ == "LOC"
+                    && exclusions::est_une_formule_d_appel(precedent.as_deref(), &value))
+            {
                 return None;
             }
             Some((typ.to_string(), value))
@@ -548,6 +627,9 @@ fn completer_raison_sociale(chars: &[char], start: usize, end: usize) -> usize {
 /// capitale initiale, sur la même ligne, liés par des espaces ou un « & »,
 /// au plus [`RECUL_MAX`], et le recul s'arrête sur un mot-outil (« Et »,
 /// « Entre ») ou un mot de facture.
+///
+/// La forme peut aussi précéder le nom : « la SARL Durand » partait en clair
+/// (mesuré le 19/12/2026). Voir [`nom_apres_la_forme`].
 pub fn societes(text: &str) -> Vec<(String, String)> {
     let chars: Vec<char> = text.chars().collect();
     let mut out: Vec<(String, String)> = Vec::new();
@@ -570,16 +652,67 @@ pub fn societes(text: &str) -> Vec<(String, String)> {
             continue;
         }
         let d = completer_raison_sociale(&chars, debut, fin);
-        if d >= debut {
-            continue;
+        let avant = (d < debut)
+            .then(|| chars[d..debut - 1].iter().collect::<String>())
+            .map(|nom| exclusions::sans_mot_societe(&nom, 1).to_string())
+            .filter(|nom| !exclusions::est_faux_positif("ORG", nom));
+        // Rien devant : la forme peut ouvrir le nom (« la SARL Durand »), si
+        // aucune ponctuation ne la ferme et qu'elle a au moins trois lettres.
+        let nom = avant.or_else(|| {
+            (fin == i && fin - debut >= 3).then(|| nom_apres_la_forme(&chars, fin)).flatten()
+        });
+        if let Some(nom) = nom {
+            if !out.iter().any(|(_, v)| *v == nom) {
+                out.push(("ORG".to_string(), nom));
+            }
         }
-        let nom: String = chars[d..debut - 1].iter().collect();
-        if exclusions::est_faux_positif("ORG", &nom) || out.iter().any(|(_, v)| *v == nom) {
-            continue;
-        }
-        out.push(("ORG".to_string(), nom));
     }
     out
+}
+
+/// Le nom qui suit une forme juridique finissant en `pos` : « SARL Durand, »,
+/// « SAS Martin & Fils », « SCI Les Tilleuls ». Mêmes mots admis que dans
+/// [`completer_raison_sociale`], plus un article en tête.
+fn nom_apres_la_forme(chars: &[char], pos: usize) -> Option<String> {
+    let mut curseur = pos; // fin du dernier mot exploré
+    let mut acquis: Option<(usize, usize)> = None;
+    for rang in 0..=RECUL_MAX {
+        if !matches!(chars.get(curseur), Some(' ' | '\u{a0}')) {
+            break;
+        }
+        let d = curseur + 1;
+        let mut f = d;
+        while f < chars.len() && !chars[f].is_whitespace() {
+            f += 1;
+        }
+        let mut net = f;
+        while net > d && matches!(chars[net - 1], '.' | ',' | ';' | ':' | ')' | '»') {
+            net -= 1;
+        }
+        let mot: String = chars[d..net].iter().collect();
+        curseur = f;
+        if mot == "&" && acquis.is_some() {
+            continue;
+        }
+        if rang == 0 && matches!(mot.as_str(), "Le" | "La" | "Les" | "LE" | "LA" | "LES") {
+            acquis = Some((d, d)); // retenu si un nom suit
+            continue;
+        }
+        if !est_un_nom_propre(&mot)
+            || (!exclusions::est_mot_de_raison_sociale(&mot)
+                && exclusions::est_faux_positif("ORG", &mot))
+            || exclusions::est_une_forme_juridique_ecrite(&mot)
+        {
+            break;
+        }
+        acquis = Some((acquis.map_or(d, |(debut, _)| debut), net));
+        if net < f {
+            break; // une ponctuation ferme le nom
+        }
+    }
+    let (d, f) = acquis.filter(|(d, f)| f > d)?;
+    let nom: String = chars[d..f].iter().collect();
+    (!exclusions::est_faux_positif("ORG", &nom)).then_some(nom)
 }
 
 /// Début du mot placé juste avant `pos`, s'il n'en est séparé que par une
@@ -826,6 +959,11 @@ mod tests {
             ("facturé par Brightwood Inc.", "Brightwood"),
             ("BERNARD FRERES SA, Lille", "BERNARD FRERES"),
             ("chez Müller GmbH", "Müller"),
+            ("Société Morel SAS", "Morel"),
+            ("la SARL Durand, au capital de 1 000 €", "Durand"),
+            ("Contrat SAS Martin & Fils signé", "Martin & Fils"),
+            ("avec la SCI Les Tilleuls.", "Les Tilleuls"),
+            ("la société SAS Atelier Morel a signé", "Atelier Morel"),
         ] {
             assert_eq!(societes(texte), vec![("ORG".to_string(), nom.to_string())], "« {texte} »");
         }
@@ -842,9 +980,64 @@ mod tests {
             "Elle et sa Sa soeur",
             "Consulting SAS",
             "co-gérant de la société",
+            "une SAS de Lyon",
+            "la SARL Les",
+            "SA FILLE EST LÀ",
+            "une SAS, Monsieur",
         ] {
             assert!(societes(texte).is_empty(), "« {texte} » → {:?}", societes(texte));
         }
+    }
+
+    /// Mesuré le 19/12/2026 : l'étiquette de la ligne suivante entrait dans le
+    /// nom, qui changeait de jeton d'un formulaire à l'autre.
+    #[test]
+    fn un_nom_n_avale_pas_l_etiquette_de_la_ligne_suivante() {
+        for texte in [
+            "Claire Martin\nAdresse",
+            "Claire Martin\r\n  Date de naissance",
+            "Bien cordialement\nClaire Martin",
+            "Madame\nClaire Martin",
+        ] {
+            let e = rogner(texte, vec![entite_sur(texte, "PERSON", texte)], None);
+            assert_eq!(
+                to_terms(texte, &e),
+                vec![("PERSON".to_string(), "Claire Martin".to_string())],
+                "{texte:?}"
+            );
+        }
+        // Deux personnes sur deux lignes restent deux personnes.
+        let texte = "Paul Durand\nClaire Martin";
+        let e = rogner(texte, vec![entite_sur(texte, "PERSON", texte)], None);
+        assert_eq!(to_terms(texte, &e).len(), 2);
+        // Un lieu replié n'est pas coupé.
+        let texte = "Saint\nDenis";
+        assert_eq!(rogner(texte, vec![entite_sur(texte, "LOCATION", texte)], None).len(), 1);
+    }
+
+    /// Les mesures du 19/12/2026 autour des sociétés et des formules.
+    #[test]
+    fn une_entite_est_debarrassee_de_ce_qui_n_est_pas_le_nom() {
+        for (texte, typ, valeur, attendu) in [
+            ("La SARL Dupont a signé", "LOCATION", "SARL Dupont", Some(("ORG", "Dupont"))),
+            ("une SAS de Lyon", "LOCATION", "SAS de Lyon", Some(("LOC", "Lyon"))),
+            ("La SARL du centre", "LOCATION", "SARL du centre", None),
+            (
+                "Société Atelier Morel",
+                "ORGANIZATION",
+                "Société Atelier Morel",
+                Some(("ORG", "Atelier Morel")),
+            ),
+            ("Société Générale", "ORGANIZATION", "Société Générale", Some(("ORG", "Société Générale"))),
+            ("Cher client", "LOCATION", "Cher", None),
+            ("dans le Cher", "LOCATION", "Cher", Some(("LOC", "Cher"))),
+        ] {
+            let attendu: Vec<(String, String)> =
+                attendu.into_iter().map(|(t, v)| (t.to_string(), v.to_string())).collect();
+            assert_eq!(to_terms(texte, &[entite_sur(texte, typ, valeur)]), attendu, "« {texte} »");
+        }
+        let texte = "une SAS de Lyon";
+        assert!(noms_en_capitales(texte, &[entite_sur(texte, "PERSON", "SAS de Lyon")]).is_empty());
     }
 
     /// Le texte du même PDF, sauts de ligne compris : le modèle rendait des

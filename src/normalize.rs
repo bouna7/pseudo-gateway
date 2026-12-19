@@ -106,11 +106,8 @@ pub fn index_form(typ: &str, value: &str) -> String {
         // 18 14 », « 06.11.81.18.14 » et « 0611811814 » sont le même téléphone.
         // Idem pour un IBAN, un numéro de carte ou un numéro de sécurité
         // sociale, qui s'écrivent groupés ou d'un bloc selon la source.
-        "PHONE" | "IBAN" | "CARD" | "NIR" => value
-            .chars()
-            .filter(char::is_ascii_alphanumeric)
-            .map(|c| c.to_ascii_lowercase())
-            .collect(),
+        "PHONE" => telephone_national(chiffres_et_lettres(value)),
+        "IBAN" | "CARD" | "NIR" => chiffres_et_lettres(value),
 
         // Un nom se cite dans n'importe quel ordre : « Mamadou Soumare » sur un
         // CV, « SOUMARE Mamadou » dans un formulaire, « soumare mamadou » dans
@@ -132,6 +129,29 @@ pub fn index_form(typ: &str, value: &str) -> String {
         "ADDRESS" => base(&value.replace([',', ';', '\n', '\r'], " ")),
 
         _ => base(value),
+    }
+}
+
+fn chiffres_et_lettres(value: &str) -> String {
+    value
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+/// Ramène un numéro français écrit avec l'indicatif à sa forme nationale :
+/// « +33 6 23… », « 0033 6 23… » et « +33 (0)6 23… » sont le même téléphone
+/// que « 06 23… », et doivent donc partager son jeton. La forme nationale est
+/// la référence : les jetons déjà attribués à « 06 23… » ne changent pas.
+fn telephone_national(chiffres: String) -> String {
+    let sans_indicatif = chiffres
+        .strip_prefix("0033")
+        .or_else(|| chiffres.strip_prefix("33"))
+        .map(|reste| reste.strip_prefix('0').unwrap_or(reste));
+    match sans_indicatif {
+        Some(reste) if reste.len() == 9 => format!("0{reste}"),
+        _ => chiffres,
     }
 }
 
@@ -191,6 +211,12 @@ mod tests {
         for ecriture in ["06 11 81 18 14", "06.11.81.18.14", "06-11-81-18-14"] {
             assert_eq!(index_form("PHONE", ecriture), reference, "« {ecriture} »");
         }
+        // L'indicatif français ne change pas le numéro.
+        for ecriture in ["+33 6 11 81 18 14", "+33611811814", "0033 6 11 81 18 14", "+33 (0)6 11 81 18 14"] {
+            assert_eq!(index_form("PHONE", ecriture), reference, "« {ecriture} »");
+        }
+        // Un numéro étranger reste lui-même.
+        assert_eq!(index_form("PHONE", "+32 470 12 34 56"), "32470123456");
     }
 
     #[test]
