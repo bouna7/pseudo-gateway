@@ -747,6 +747,10 @@ Bonjour Marie Dupont,
 Je vous confirme votre rendez-vous jeudi à 14 h à Lyon. […]
 ```
 
+En **Java**, le projet [`pseudo-api-exemple`](https://github.com/bouna7/pseudo-api-exemple) est
+une petite API Spring Boot complète qui suit les mêmes étapes, avec un formulaire
+et une installation pas à pas.
+
 L'appel lui-même, qui prend la place de la fonction simulée plus haut :
 
 <details>
@@ -872,6 +876,9 @@ indiqué par la passerelle puis réessaient, deux fois au plus.
 Le plus propre : un `Advisor` Spring AI qui appelle `/pseudonymize` avant l'envoi
 au modèle et `/depseudonymize` après réception. La logique crypto reste isolée
 en Rust ; Spring AI ne voit qu'un point d'entrée.
+
+Pour partir d'un projet qui fonctionne : [`pseudo-api-exemple`](https://github.com/bouna7/pseudo-api-exemple),
+une API Spring Boot minimale avec Claude, installation pas à pas comprise.
 
 ## Limite à assumer
 

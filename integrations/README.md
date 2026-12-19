@@ -50,7 +50,8 @@ echo $gw->depseudonymize($reponse);
 Avec un vrai modèle (Claude) :
 [`exemple_claude.py`](python/exemple_claude.py),
 [`exemple-claude.mjs`](javascript/exemple-claude.mjs) et
-[`exemple-claude.php`](php/exemple-claude.php).
+[`exemple-claude.php`](php/exemple-claude.php). En Java, voir le projet Spring Boot
+[`pseudo-api-exemple`](https://github.com/bouna7/pseudo-api-exemple).
 
 Des exemples complets, prêts à exécuter, sont dans le
 [README principal](../README.md#intégrer-depuis-python-javascript-ou-php).
