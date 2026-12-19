@@ -23,14 +23,23 @@ pub trait VaultStore: Send + Sync {
     /// Jeton déjà associé à cet index aveugle, ou `None` si la valeur est nouvelle.
     async fn token_for_index(&self, tenant: &str, bi: &str) -> Result<Option<String>, VaultError>;
 
-    /// Crée un jeton pour `bi` **si absent**, de façon atomique (gère la course
-    /// concurrente). Renvoie le jeton effectif — le nouveau, ou l'existant si un
-    /// autre appel l'a créé entre-temps (auquel cas `blob` est simplement ignoré).
-    async fn create_token(
+    /// Réserve le prochain numéro de ce type et rend le nom du jeton, `TYPE_N`.
+    ///
+    /// Le jeton n'existe pas encore : il faut connaître son nom **avant** de
+    /// chiffrer la valeur, qui lui est liée (voir `keys::Keyring::encrypt`).
+    /// Un nom réservé puis jamais enregistré laisse un trou dans la
+    /// numérotation, sans autre conséquence.
+    async fn reserve_token(&self, tenant: &str, typ: &str) -> Result<String, VaultError>;
+
+    /// Enregistre `token` et son blob pour `bi` **si `bi` n'a pas encore de
+    /// jeton**, de façon atomique (gère la course concurrente). Renvoie le jeton
+    /// effectif — celui-ci, ou l'existant si un autre appel l'a créé entre-temps
+    /// (auquel cas rien n'est écrit, et `token` reste inutilisé).
+    async fn commit_token(
         &self,
         tenant: &str,
-        typ: &str,
         bi: &str,
+        token: &str,
         blob: &[u8],
     ) -> Result<String, VaultError>;
 
@@ -99,11 +108,21 @@ impl VaultStore for InMemoryVaultStore {
         Ok(guard.index.get(&(tenant.to_owned(), bi.to_owned())).cloned())
     }
 
-    async fn create_token(
+    async fn reserve_token(&self, tenant: &str, typ: &str) -> Result<String, VaultError> {
+        let mut guard = self.inner.lock().map_err(|_| VaultError::Poisoned)?;
+        let c = guard
+            .counters
+            .entry((tenant.to_owned(), typ.to_owned()))
+            .or_insert(0);
+        *c += 1;
+        Ok(format!("{typ}_{c}"))
+    }
+
+    async fn commit_token(
         &self,
         tenant: &str,
-        typ: &str,
         bi: &str,
+        token: &str,
         blob: &[u8],
     ) -> Result<String, VaultError> {
         let mut guard = self.inner.lock().map_err(|_| VaultError::Poisoned)?;
@@ -113,18 +132,11 @@ impl VaultStore for InMemoryVaultStore {
         if let Some(existing) = guard.index.get(&index_key) {
             return Ok(existing.clone());
         }
-        let counter_key = (tenant.to_owned(), typ.to_owned());
-        let n = {
-            let c = guard.counters.entry(counter_key).or_insert(0);
-            *c += 1;
-            *c
-        };
-        let token = format!("{typ}_{n}");
         guard
             .tokens
-            .insert((tenant.to_owned(), token.clone()), blob.to_vec());
-        guard.index.insert(index_key, token.clone());
-        Ok(token)
+            .insert((tenant.to_owned(), token.to_owned()), blob.to_vec());
+        guard.index.insert(index_key, token.to_owned());
+        Ok(token.to_owned())
     }
 
     async fn blob_for_token(
@@ -184,21 +196,22 @@ fn trier(comptes: HashMap<&str, usize>) -> Vec<(String, usize)> {
 /// Création atomique d'un jeton, côté serveur Redis (évite toute course entre
 /// deux requêtes concurrentes sur la même valeur).
 ///
-///   KEYS[1] = clé index aveugle (…:bi:<bi>)   KEYS[2] = clé compteur (…:cnt:<type>)
-///   ARGV[1] = type   ARGV[2] = blob chiffré   ARGV[3] = préfixe des clés jeton (…:tok:)
+///   KEYS[1] = clé index aveugle (…:bi:<bi>)   KEYS[2] = clé du jeton (…:tok:<jeton>)
+///   ARGV[1] = jeton réservé   ARGV[2] = blob chiffré
 ///
-/// Si l'index existe déjà → renvoie le jeton existant (le blob est ignoré).
-/// Sinon → INCR du compteur, construit `TYPE_N`, écrit index + blob, renvoie le jeton.
-const CREATE_TOKEN_LUA: &str = r#"
+/// Si l'index existe déjà → renvoie le jeton existant (rien n'est écrit).
+/// Sinon → écrit index + blob, renvoie le jeton réservé.
+///
+/// Le numéro n'est plus tiré ici : il est réservé avant (INCR du compteur),
+/// parce que le blob est chiffré pour le nom de son jeton.
+const COMMIT_TOKEN_LUA: &str = r#"
 local existing = redis.call('GET', KEYS[1])
 if existing then
   return existing
 end
-local n = redis.call('INCR', KEYS[2])
-local token = ARGV[1] .. '_' .. n
-redis.call('SET', KEYS[1], token)
-redis.call('SET', ARGV[3] .. token, ARGV[2])
-return token
+redis.call('SET', KEYS[1], ARGV[1])
+redis.call('SET', KEYS[2], ARGV[2])
+return ARGV[1]
 "#;
 
 /// Coffre persistant adossé à Redis. Le jeton créé survit aux redémarrages du
@@ -208,7 +221,7 @@ return token
 /// dans le même slot, ce qui rend le script Lua multi-clés valide même en Redis Cluster.
 pub struct RedisVaultStore {
     conn: ConnectionManager,
-    create: Script,
+    commit: Script,
 }
 
 impl RedisVaultStore {
@@ -220,7 +233,7 @@ impl RedisVaultStore {
             .map_err(|e| VaultError::Store(e.to_string()))?;
         Ok(Self {
             conn,
-            create: Script::new(CREATE_TOKEN_LUA),
+            commit: Script::new(COMMIT_TOKEN_LUA),
         })
     }
 
@@ -271,29 +284,34 @@ impl VaultStore for RedisVaultStore {
         Ok(token)
     }
 
-    async fn create_token(
+    async fn reserve_token(&self, tenant: &str, typ: &str) -> Result<String, VaultError> {
+        let mut conn = self.conn.clone();
+        let n: u64 = conn
+            .incr(format!("{}:cnt:{typ}", Self::ns(tenant)), 1)
+            .await
+            .map_err(|e| VaultError::Store(e.to_string()))?;
+        Ok(format!("{typ}_{n}"))
+    }
+
+    async fn commit_token(
         &self,
         tenant: &str,
-        typ: &str,
         bi: &str,
+        token: &str,
         blob: &[u8],
     ) -> Result<String, VaultError> {
         let ns = Self::ns(tenant);
-        let bi_key = format!("{ns}:bi:{bi}");
-        let cnt_key = format!("{ns}:cnt:{typ}");
-        let tok_prefix = format!("{ns}:tok:");
         let mut conn = self.conn.clone();
-        let token: String = self
-            .create
-            .key(bi_key)
-            .key(cnt_key)
-            .arg(typ)
+        let effectif: String = self
+            .commit
+            .key(format!("{ns}:bi:{bi}"))
+            .key(format!("{ns}:tok:{token}"))
+            .arg(token)
             .arg(blob)
-            .arg(tok_prefix)
             .invoke_async(&mut conn)
             .await
             .map_err(|e| VaultError::Store(e.to_string()))?;
-        Ok(token)
+        Ok(effectif)
     }
 
     async fn blob_for_token(
@@ -388,17 +406,23 @@ mod tests {
         let url = std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379".into());
         let store = RedisVaultStore::connect(&url).await.expect("connexion Redis");
 
-        let bi = "bi_test_phase2";
+        // Un index neuf à chaque lancement : le test ne dépend pas du précédent.
+        let bi = &format!("bi_test_{}", crate::accounts::random_hex(6));
+        let reserve = store.reserve_token("tenantA", "EMAIL").await.expect("réservation");
         let tok = store
-            .create_token("tenantA", "EMAIL", bi, b"secret@x.fr")
+            .commit_token("tenantA", bi, &reserve, b"secret@x.fr")
             .await
-            .expect("create");
-        // Idempotence : même index → même jeton.
+            .expect("enregistrement");
+        assert_eq!(tok, reserve);
+        // Idempotence : même index → même jeton, et le second nom reste inutilisé.
+        let autre = store.reserve_token("tenantA", "EMAIL").await.expect("réservation");
+        assert_ne!(autre, reserve);
         let tok2 = store
-            .create_token("tenantA", "EMAIL", bi, b"autre")
+            .commit_token("tenantA", bi, &autre, b"autre")
             .await
-            .expect("create idempotent");
+            .expect("enregistrement idempotent");
         assert_eq!(tok, tok2);
+        assert_eq!(store.blob_for_token("tenantA", &autre).await.unwrap(), None);
         // Lookup index + blob.
         assert_eq!(store.token_for_index("tenantA", bi).await.unwrap(), Some(tok.clone()));
         assert_eq!(

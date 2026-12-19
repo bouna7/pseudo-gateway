@@ -3,6 +3,9 @@
 //! - **Chiffrement** : chaque blob est `key_id(4, big-endian) || nonce(12) || ciphertext`.
 //!   Le `key_id` rend le blob auto-descriptif → la rotation ajoute de nouvelles
 //!   versions de clé sans rendre les anciens blobs indéchiffrables.
+//! - **Lien valeur ↔ jeton** : depuis la 0.5.19, chaque valeur est chiffrée avec
+//!   son espace et son jeton en donnée associée (bit de poids fort du `key_id`
+//!   à 1). Voir [`Keyring::encrypt`].
 //! - **Blind index** : `HMAC-SHA256(index_key, tenant \0 type \0 valeur)`. Déduplique
 //!   sans stocker la valeur en clair ; le `tenant` empêche la corrélation entre tenants.
 //!   La clé d'index doit rester **stable** au travers des rotations (sinon la
@@ -20,6 +23,21 @@ use std::collections::{BTreeMap, HashMap};
 use thiserror::Error;
 
 type HmacSha256 = Hmac<Sha256>;
+
+/// Bit de poids fort du `key_id` d'un blob : la valeur est liée à son jeton.
+/// Les identifiants de clé restent donc en dessous de 2³¹.
+const LIE: u32 = 0x8000_0000;
+
+/// Ce à quoi une valeur est liée : son espace et son jeton. La longueur de
+/// l'espace précède son nom, pour que deux couples différents ne donnent jamais
+/// la même suite d'octets.
+fn contexte(tenant: &str, token: &str) -> Vec<u8> {
+    let mut c = b"pseudo-gateway/blob/v2".to_vec();
+    c.extend_from_slice(&(tenant.len() as u64).to_be_bytes());
+    c.extend_from_slice(tenant.as_bytes());
+    c.extend_from_slice(token.as_bytes());
+    c
+}
 
 /// Erreurs de chargement / format de clé.
 #[derive(Debug, Error)]
@@ -82,27 +100,57 @@ impl Keyring {
         }
     }
 
-    /// Chiffre avec la clé courante. Renvoie `key_id || nonce || ciphertext`.
-    pub fn encrypt(&self, plaintext: &str) -> Vec<u8> {
+    /// Chiffre `plaintext` avec la clé courante, **pour ce jeton de cet espace**.
+    /// Renvoie `key_id || nonce || ciphertext`, bit [`LIE`] levé.
+    ///
+    /// # Pourquoi lier la valeur à son jeton
+    ///
+    /// Sans ce lien, un blob se déchiffrait où qu'on le pose. Qui pouvait écrire
+    /// dans le store sans connaître la clé pouvait donc recopier la valeur d'un
+    /// autre compte sous un jeton du sien, puis la lire par l'API ; ou échanger
+    /// deux valeurs, et faire restituer une personne à la place d'une autre
+    /// (relevé à l'audit du 19/12/2026). L'espace et le jeton entrent désormais
+    /// dans le calcul d'authenticité : déplacé, le blob ne se déchiffre plus.
+    ///
+    /// Le coût est celui de quelques dizaines d'octets de plus à authentifier.
+    pub fn encrypt(&self, plaintext: &str, tenant: &str, token: &str) -> Vec<u8> {
         let body = self
             .ciphers
             .get(&self.current_id)
             .expect("la clé courante existe toujours dans le trousseau")
-            .encrypt(plaintext);
+            .encrypt(plaintext, &contexte(tenant, token));
+        let mut out = (self.current_id | LIE).to_be_bytes().to_vec();
+        out.extend_from_slice(&body);
+        out
+    }
+
+    /// Le format d'avant la 0.5.19 : la valeur n'est liée à rien.
+    #[cfg(test)]
+    pub fn encrypt_sans_lien(&self, plaintext: &str) -> Vec<u8> {
+        let body = self.ciphers[&self.current_id].encrypt(plaintext, &[]);
         let mut out = self.current_id.to_be_bytes().to_vec();
         out.extend_from_slice(&body);
         out
     }
 
-    /// Déchiffre un blob `key_id || nonce || ciphertext`. `None` si la version de
-    /// clé est inconnue (clé retirée) ou si l'authentification GCM échoue.
-    pub fn decrypt(&self, blob: &[u8]) -> Option<String> {
+    /// Déchiffre le blob rangé sous `token` dans l'espace `tenant`. `None` si la
+    /// version de clé est inconnue (clé retirée), si l'authentification GCM
+    /// échoue, ou si le blob a été chiffré pour un autre jeton ou un autre
+    /// espace.
+    ///
+    /// Un blob d'avant la 0.5.19 (bit [`LIE`] baissé) n'est lié à rien : il
+    /// reste lisible tel quel. Baisser le bit d'un blob lié ne le rend pas
+    /// lisible, la donnée associée faisant partie de ce que GCM authentifie.
+    pub fn decrypt(&self, blob: &[u8], tenant: &str, token: &str) -> Option<String> {
         if blob.len() < 4 {
             return None;
         }
         let (id_bytes, rest) = blob.split_at(4);
         let id = u32::from_be_bytes([id_bytes[0], id_bytes[1], id_bytes[2], id_bytes[3]]);
-        self.ciphers.get(&id)?.decrypt(rest)
+        if id & LIE == 0 {
+            return self.ciphers.get(&id)?.decrypt(rest, &[]);
+        }
+        self.ciphers.get(&(id & !LIE))?.decrypt(rest, &contexte(tenant, token))
     }
 
     /// Index aveugle d'une valeur, scopé par tenant + type (déduplication sans clair).
@@ -193,6 +241,12 @@ fn load_from_env() -> Result<Keyring, KeyError> {
                 if value.trim().is_empty() {
                     continue; // variable injectée vide (ex. ${PSEUDO_KEY_2:-}) → ignorée
                 }
+                if id >= LIE {
+                    return Err(KeyError::Invalid(format!(
+                        "{name} : numéro de clé trop grand (maximum {})",
+                        LIE - 1
+                    )));
+                }
                 raw.insert(id, parse_hex32(&name, &value)?);
             }
         }
@@ -268,10 +322,10 @@ mod tests {
     #[test]
     fn chiffrement_round_trip_avec_unicode() {
         let kr = Keyring::from_master(&[2u8; 32]);
-        let blob = kr.encrypt("Hélène €");
-        assert_eq!(kr.decrypt(&blob).as_deref(), Some("Hélène €"));
-        assert!(kr.decrypt(b"xx").is_none(), "blob trop court => None");
-        assert_eq!(&blob[..4], &1u32.to_be_bytes(), "key_id en tête du blob");
+        let blob = kr.encrypt("Hélène €", "t", "PERSON_1");
+        assert_eq!(kr.decrypt(&blob, "t", "PERSON_1").as_deref(), Some("Hélène €"));
+        assert!(kr.decrypt(b"xx", "t", "PERSON_1").is_none(), "blob trop court => None");
+        assert_eq!(&blob[..4], &(1u32 | LIE).to_be_bytes(), "key_id en tête du blob");
     }
 
     #[test]
@@ -282,8 +336,8 @@ mod tests {
         let mut c1 = HashMap::new();
         c1.insert(1u32, Cipher::new(&[1u8; 32]));
         let kr1 = Keyring::new(c1, 1, index_key);
-        let blob_v1 = kr1.encrypt("secret-v1");
-        assert_eq!(&blob_v1[..4], &1u32.to_be_bytes());
+        let blob_v1 = kr1.encrypt("secret-v1", "t", "X_1");
+        assert_eq!(&blob_v1[..4], &(1u32 | LIE).to_be_bytes());
 
         // Rotation : on ajoute la clé 2 et on la rend courante (la clé 1 reste chargée).
         let mut c2 = HashMap::new();
@@ -292,11 +346,11 @@ mod tests {
         let kr2 = Keyring::new(c2, 2, index_key);
 
         // Ancien blob (chiffré v1) toujours déchiffrable.
-        assert_eq!(kr2.decrypt(&blob_v1).as_deref(), Some("secret-v1"));
+        assert_eq!(kr2.decrypt(&blob_v1, "t", "X_1").as_deref(), Some("secret-v1"));
         // Nouveau chiffrement utilise la clé 2.
-        let blob_v2 = kr2.encrypt("secret-v2");
-        assert_eq!(&blob_v2[..4], &2u32.to_be_bytes());
-        assert_eq!(kr2.decrypt(&blob_v2).as_deref(), Some("secret-v2"));
+        let blob_v2 = kr2.encrypt("secret-v2", "t", "X_2");
+        assert_eq!(&blob_v2[..4], &(2u32 | LIE).to_be_bytes());
+        assert_eq!(kr2.decrypt(&blob_v2, "t", "X_2").as_deref(), Some("secret-v2"));
         // L'index reste stable au travers de la rotation (déduplication intacte).
         assert_eq!(
             kr1.blind_index("t", "EMAIL", "a@b.fr"),
@@ -307,7 +361,37 @@ mod tests {
         let mut only1 = HashMap::new();
         only1.insert(1u32, Cipher::new(&[1u8; 32]));
         let kr_only1 = Keyring::new(only1, 1, index_key);
-        assert!(kr_only1.decrypt(&blob_v2).is_none());
+        assert!(kr_only1.decrypt(&blob_v2, "t", "X_2").is_none());
+    }
+
+    /// Audit du 19/12/2026 : un blob se déchiffrait où qu'on le pose.
+    #[test]
+    fn une_valeur_ne_se_dechiffre_que_sous_son_jeton_et_dans_son_espace() {
+        let kr = Keyring::from_master(&[3u8; 32]);
+        let blob = kr.encrypt("Paul Durand", "acc_a:dossier", "PERSON_1");
+        assert_eq!(kr.decrypt(&blob, "acc_a:dossier", "PERSON_1").as_deref(), Some("Paul Durand"));
+        for (tenant, token) in [
+            ("acc_a:dossier", "PERSON_2"),  // autre jeton
+            ("acc_a:dossier", "PERSON_10"), // jeton dont le sien est un préfixe
+            ("acc_b:dossier", "PERSON_1"),  // autre compte
+            ("acc_a", "PERSON_1"),          // autre espace du même compte
+            ("acc_a:dossierPERSON", "_1"),  // même suite de caractères, autre découpe
+        ] {
+            assert!(kr.decrypt(&blob, tenant, token).is_none(), "{tenant} / {token}");
+        }
+        // Baisser le bit ne ramène pas le blob à l'ancien format.
+        let mut maquille = blob.clone();
+        maquille[0] &= 0x7f;
+        assert!(kr.decrypt(&maquille, "acc_a:dossier", "PERSON_1").is_none());
+    }
+
+    /// Les valeurs chiffrées avant la 0.5.19 restent lisibles.
+    #[test]
+    fn un_blob_d_avant_le_lien_reste_lisible() {
+        let kr = Keyring::from_master(&[4u8; 32]);
+        let ancien = kr.encrypt_sans_lien("Lucie Bernard");
+        assert_eq!(&ancien[..4], &1u32.to_be_bytes());
+        assert_eq!(kr.decrypt(&ancien, "acc_a", "PERSON_7").as_deref(), Some("Lucie Bernard"));
     }
 
     #[test]

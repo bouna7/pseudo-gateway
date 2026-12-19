@@ -398,8 +398,10 @@ impl Vault {
             }
         }
 
-        let blob = self.keyring.encrypt(value);
-        self.store.create_token(tenant, typ, &bi, &blob).await
+        // Le nom du jeton d'abord : la valeur est chiffrée pour lui.
+        let token = self.store.reserve_token(tenant, typ).await?;
+        let blob = self.keyring.encrypt(value, tenant, &token);
+        self.store.commit_token(tenant, &bi, &token, &blob).await
     }
 
     /// Rattache la forme canonique de chaque valeur déjà au coffre à son jeton.
@@ -421,7 +423,7 @@ impl Vault {
             let Some(typ) = token.rsplit_once('_').map(|(t, _)| t) else {
                 continue;
             };
-            let Some(value) = self.keyring.decrypt(&blob) else {
+            let Some(value) = self.keyring.decrypt(&blob, tenant, &token) else {
                 continue; // blob d'une ancienne clé : on le laisse tel quel
             };
             let canonical = normalize::index_form(typ, &value);
@@ -450,7 +452,7 @@ impl Vault {
     pub async fn sonder(&self, tenant: &str, token: &str) -> Result<Sonde, VaultError> {
         Ok(match self.store.blob_for_token(tenant, token).await? {
             None => Sonde::Absent,
-            Some(blob) => match self.keyring.decrypt(&blob) {
+            Some(blob) => match self.keyring.decrypt(&blob, tenant, token) {
                 Some(_) => Sonde::Restituable,
                 None => Sonde::CleManquante,
             },
@@ -605,7 +607,7 @@ impl Vault {
             result.push_str(&text[last..whole.start()]);
             let mut restitue = false;
             match self.store.blob_for_token(tenant, token).await? {
-                Some(blob) => match self.keyring.decrypt(&blob) {
+                Some(blob) => match self.keyring.decrypt(&blob, tenant, token) {
                     Some(value) => {
                         result.push_str(&value);
                         restitue = true;
@@ -638,6 +640,57 @@ mod tests {
     fn vault() -> Vault {
         let keyring = Keyring::from_master(&[7u8; 32]);
         Vault::new(keyring, Arc::new(InMemoryVaultStore::new()))
+    }
+
+    /// Audit du 19/12/2026 : qui écrit dans le store sans connaître la clé ne
+    /// doit rien pouvoir lire en déplaçant une valeur.
+    #[tokio::test]
+    async fn une_valeur_deplacee_dans_le_store_n_est_pas_restituee() {
+        let store = Arc::new(InMemoryVaultStore::new());
+        let v = Vault::new(Keyring::from_master(&[5u8; 32]), store.clone());
+        let (masque, _) = v.pseudonymize("acc_victime", "paul@exemple.fr", &[]).await.unwrap();
+        assert_eq!(masque, "[EMAIL_1]");
+        let vole = store.blob_for_token("acc_victime", "EMAIL_1").await.unwrap().unwrap();
+
+        // Recopiée sous un jeton d'un autre compte.
+        let ailleurs = store.reserve_token("acc_attaquant", "EMAIL").await.unwrap();
+        store.commit_token("acc_attaquant", "index-forgé", &ailleurs, &vole).await.unwrap();
+        let r = v.depseudonymize_detaille("acc_attaquant", "[EMAIL_1]").await.unwrap();
+        assert_eq!(r.texte, "[EMAIL_1]");
+        assert_eq!(r.non_resolus, vec!["EMAIL_1"]);
+
+        // Recopiée sous un autre jeton du même compte.
+        let voisin = store.reserve_token("acc_victime", "EMAIL").await.unwrap();
+        store.commit_token("acc_victime", "index-forgé", &voisin, &vole).await.unwrap();
+        assert_eq!(voisin, "EMAIL_2");
+        assert_eq!(
+            v.depseudonymize("acc_victime", "[EMAIL_1] [EMAIL_2]").await.unwrap(),
+            "paul@exemple.fr [EMAIL_2]"
+        );
+        assert_eq!(v.sonder("acc_victime", "EMAIL_2").await.unwrap(), Sonde::CleManquante);
+    }
+
+    /// Deux demandes simultanées pour la même valeur neuve : un seul jeton, et
+    /// sa valeur se déchiffre — le blob gardé est bien celui chiffré pour lui.
+    #[tokio::test]
+    async fn deux_creations_simultanees_donnent_un_seul_jeton_lisible() {
+        let v = Arc::new(Vault::new(
+            Keyring::from_master(&[6u8; 32]),
+            Arc::new(InMemoryVaultStore::new()),
+        ));
+        let taches: Vec<_> = (0..16)
+            .map(|_| {
+                let v = v.clone();
+                tokio::spawn(async move { v.pseudonymize("t", "paul@exemple.fr", &[]).await.unwrap().0 })
+            })
+            .collect();
+        let mut masques = Vec::new();
+        for t in taches {
+            masques.push(t.await.unwrap());
+        }
+        masques.dedup();
+        assert_eq!(masques.len(), 1, "{masques:?}");
+        assert_eq!(v.depseudonymize("t", &masques[0]).await.unwrap(), "paul@exemple.fr");
     }
 
     /// Les deux causes d'un jeton laissé intact, que l'API publique confond.
@@ -1008,8 +1061,10 @@ mod tests {
 
         // Ancien schéma : index = HMAC de la chaîne brute.
         let brut = keyring.blind_index("t1", "PERSON", "MAMADOU SOUMARE");
-        let blob = keyring.encrypt("MAMADOU SOUMARE");
-        let token = store.create_token("t1", "PERSON", &brut, &blob).await.unwrap();
+        // … et valeur chiffrée sans lien avec son jeton, comme avant la 0.5.19.
+        let blob = keyring.encrypt_sans_lien("MAMADOU SOUMARE");
+        let token = store.reserve_token("t1", "PERSON").await.unwrap();
+        store.commit_token("t1", &brut, &token, &blob).await.unwrap();
 
         let v = Vault::new(keyring, store);
         let (examines, rattaches) = v.reindex("t1").await.unwrap();
