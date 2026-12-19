@@ -245,8 +245,40 @@ fn effacer_formats_stricts(text: &str) -> Option<(String, Vec<bool>)> {
     Some((lu, efface))
 }
 
-/// Découpe chaque entité autour des caractères effacés, et retire les espaces
-/// de bord de chaque morceau.
+/// Marque, caractère par caractère, les lignes vides : toute suite d'espaces
+/// qui contient au moins deux retours à la ligne.
+fn lignes_vides(chars: &[char]) -> Vec<bool> {
+    let mut vides = vec![false; chars.len()];
+    let mut i = 0;
+    while i < chars.len() {
+        let debut = i;
+        while i < chars.len() && chars[i].is_whitespace() {
+            i += 1;
+        }
+        if chars[debut..i].iter().filter(|c| **c == '\n').count() >= 2 {
+            vides[debut..i].fill(true);
+        }
+        if i == debut {
+            i += 1;
+        }
+    }
+    vides
+}
+
+/// Découpe chaque entité autour des lignes vides et des caractères effacés, et
+/// retire les espaces de bord de chaque morceau.
+///
+/// # Les lignes vides
+///
+/// Un nom ne traverse pas un paragraphe, mais le modèle, lui, le traverse.
+/// Mesuré le 18/12/2026 sur le texte d'un PDF : « Signature⏎⏎Fait » en
+/// `PERSON` et « Accord de confidentialité⏎⏎18 décembre 2026 » en
+/// `ORGANIZATION`. Coupés, les morceaux passent un à un devant
+/// [`exclusions::est_faux_positif`], et un vrai nom resté dans l'un d'eux est
+/// masqué. Un retour à la ligne simple ne coupe pas : un PDF replie volontiers
+/// « Claire⏎Martin ».
+///
+/// # Les caractères effacés
 ///
 /// Garde-fou plus que cas mesuré : si le modèle rendait d'un seul tenant
 /// « Julie Robert ⟨NIR effacé⟩ Paul », la valeur lue dans le texte d'origine
@@ -258,11 +290,9 @@ fn rogner(
     entities: Vec<PresidioEntity>,
     efface: Option<&[bool]>,
 ) -> Vec<PresidioEntity> {
-    let Some(efface) = efface else {
-        return entities;
-    };
     let chars: Vec<char> = text.chars().collect();
-    let garde = |i: usize| i < chars.len() && !efface[i];
+    let vides = lignes_vides(&chars);
+    let garde = |i: usize| i < chars.len() && !vides[i] && !efface.is_some_and(|e| e[i]);
     let mut sortie = Vec::new();
     for e in entities {
         let fin = e.end.min(chars.len());
@@ -305,6 +335,11 @@ fn rogner(
 /// (cf. [`adoucir_majuscules`]). Les valeurs trouvées deux fois ne posent pas de
 /// problème : la résolution de chevauchement du coffre écarte les doublons.
 pub async fn enrichir(text: &str, terms: &mut Vec<crate::pseudonymize::CustomTerm>) {
+    // Sans le modèle : elles restent masquées quand Presidio est indisponible.
+    for (typ, value) in societes(text) {
+        terms.push(crate::pseudonymize::CustomTerm { typ, value });
+    }
+
     // Le modèle lit le texte privé de ses données à format strict ; les
     // valeurs, elles, sont toujours extraites du texte d'origine.
     let effacement = effacer_formats_stricts(text);
@@ -417,6 +452,9 @@ pub fn to_terms(text: &str, entities: &[PresidioEntity]) -> Vec<(String, String)
                 return None;
             }
             let mut value: String = chars[start..e.end].iter().collect();
+            if typ == "ORG" {
+                value = exclusions::sans_forme_juridique(&value).to_string();
+            }
             if typ == "PERSON" {
                 // « Madame Clara Lemoine » et « Clara Lemoine » doivent
                 // partager un jeton : la civilité reste en clair.
@@ -491,6 +529,57 @@ fn completer_raison_sociale(chars: &[char], start: usize, end: usize) -> usize {
         debut = d;
     }
     debut
+}
+
+/// Les sociétés nommées devant leur forme juridique : « Atelier Morel SAS »,
+/// « Durand & Fils SARL », « Brightwood Inc. ». Rendues sans la forme (voir
+/// [`exclusions::sans_forme_juridique`]).
+///
+/// # Pourquoi
+///
+/// Le modèle français ne voyait rien dans « Et Atelier Morel SAS, 8 avenue
+/// Victor Hugo, 33000 Bordeaux » : la société, partie à un accord de
+/// confidentialité, partait en clair alors que son adresse était masquée
+/// (mesuré le 18/12/2026, `fr_core_news_lg`). Une forme juridique écrite après
+/// un nom propre est un indice plus sûr que le modèle : la règle s'en sert
+/// directement, sans lui.
+///
+/// Le nom est repris comme le fait [`completer_raison_sociale`] : mots à
+/// capitale initiale, sur la même ligne, liés par des espaces ou un « & »,
+/// au plus [`RECUL_MAX`], et le recul s'arrête sur un mot-outil (« Et »,
+/// « Entre ») ou un mot de facture.
+pub fn societes(text: &str) -> Vec<(String, String)> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i].is_whitespace() {
+            i += 1;
+            continue;
+        }
+        let debut = i;
+        while i < chars.len() && !chars[i].is_whitespace() {
+            i += 1;
+        }
+        let mut fin = i;
+        while fin > debut && matches!(chars[fin - 1], '.' | ',' | ';' | ':' | ')' | '»') {
+            fin -= 1;
+        }
+        let forme: String = chars[debut..fin].iter().collect();
+        if !exclusions::est_une_forme_juridique_ecrite(&forme) {
+            continue;
+        }
+        let d = completer_raison_sociale(&chars, debut, fin);
+        if d >= debut {
+            continue;
+        }
+        let nom: String = chars[d..debut - 1].iter().collect();
+        if exclusions::est_faux_positif("ORG", &nom) || out.iter().any(|(_, v)| *v == nom) {
+            continue;
+        }
+        out.push(("ORG".to_string(), nom));
+    }
+    out
 }
 
 /// Début du mot placé juste avant `pos`, s'il n'en est séparé que par une
@@ -700,22 +789,121 @@ mod tests {
         let entites = [entite_sur(texte, "ORGANIZATION", "Consulting")];
         assert_eq!(to_terms(texte, &entites), org("Brightwood Consulting"));
 
-        // Même chose pour une forme juridique, et à travers un « & ».
+        // Même chose pour une forme juridique, et à travers un « & ». La
+        // forme, elle, reste hors du jeton.
         let texte = "Total due 41.24 €\nBrightwood Inc.";
         assert_eq!(
             to_terms(texte, &[entite_sur(texte, "ORGANIZATION", "Inc")]),
-            org("Brightwood Inc")
+            org("Brightwood")
         );
         let texte = "Signed by Miller & Sons LLC today";
         assert_eq!(
             to_terms(texte, &[entite_sur(texte, "ORGANIZATION", "LLC")]),
-            org("Miller & Sons LLC")
+            org("Miller & Sons")
         );
         // Les mots génériques intermédiaires sont repris avec le nom.
         let texte = "chez Brightwood Digital Consulting";
         assert_eq!(
             to_terms(texte, &[entite_sur(texte, "ORGANIZATION", "Consulting")]),
             org("Brightwood Digital Consulting")
+        );
+    }
+
+    /// Le cas du 18/12/2026 : un accord de confidentialité dont le modèle ne
+    /// voyait aucune des deux sociétés, ou une seule à moitié.
+    #[test]
+    fn une_societe_est_reconnue_a_sa_forme_juridique() {
+        let texte = "Accord de confidentialité\n Entre :\n Durand & Fils SARL, 14 rue de la République, 69002 Lyon, ci-après « la partie divulgatrice »\n Et Atelier Morel SAS, 8 avenue Victor Hugo, 33000 Bordeaux, ci-après « la partie réceptrice »";
+        assert_eq!(
+            societes(texte),
+            vec![
+                ("ORG".to_string(), "Durand & Fils".to_string()),
+                ("ORG".to_string(), "Atelier Morel".to_string()),
+            ]
+        );
+        for (texte, nom) in [
+            ("Entre Atelier Morel SAS et nous", "Atelier Morel"),
+            ("facturé par Brightwood Inc.", "Brightwood"),
+            ("BERNARD FRERES SA, Lille", "BERNARD FRERES"),
+            ("chez Müller GmbH", "Müller"),
+        ] {
+            assert_eq!(societes(texte), vec![("ORG".to_string(), nom.to_string())], "« {texte} »");
+        }
+    }
+
+    /// Une forme juridique sans nom propre devant elle ne nomme rien, et un
+    /// mot ordinaire n'est pas lu comme une forme.
+    #[test]
+    fn une_forme_juridique_sans_nom_n_est_pas_une_societe() {
+        for texte in [
+            "une SAS au capital de 1 000 €",
+            "Statuts de la SARL",
+            "Il a vendu sa maison",
+            "Elle et sa Sa soeur",
+            "Consulting SAS",
+            "co-gérant de la société",
+        ] {
+            assert!(societes(texte).is_empty(), "« {texte} » → {:?}", societes(texte));
+        }
+    }
+
+    /// Le texte du même PDF, sauts de ligne compris : le modèle rendait des
+    /// entités à cheval sur deux paragraphes.
+    #[test]
+    fn une_entite_ne_traverse_pas_une_ligne_vide() {
+        let texte = "Accord de confidentialité\r\n\r\n18 décembre 2026\r\n\r\nObjet\r\n\r\nSignature\r\n\r\nFait à Lyon";
+        let e = rogner(
+            texte,
+            vec![
+                entite_sur(texte, "ORGANIZATION", "Accord de confidentialité\r\n\r\n18 décembre 2026\r\n\r\n"),
+                entite_sur(texte, "ORGANIZATION", "Objet\r\n\r\n"),
+                entite_sur(texte, "PERSON", "Signature\r\n\r\nFait"),
+            ],
+            None,
+        );
+        assert!(to_terms(texte, &e).is_empty(), "{:?}", to_terms(texte, &e));
+
+        // Un vrai nom pris dans le même bloc reste masqué…
+        let texte = "Signature\n\nClaire Martin";
+        let e = rogner(texte, vec![entite_sur(texte, "PERSON", texte)], None);
+        assert_eq!(to_terms(texte, &e), vec![("PERSON".to_string(), "Claire Martin".to_string())]);
+        // … et un nom replié sur la ligne suivante n'est pas coupé.
+        let texte = "Claire\nMartin";
+        assert_eq!(rogner(texte, vec![entite_sur(texte, "PERSON", texte)], None).len(), 1);
+    }
+
+    /// Le cas du 18/12/2026 : « Fait à Lyon » devenait « [PERSON_3] à [LOC_1] ».
+    #[test]
+    fn la_cloture_d_un_acte_n_est_pas_une_personne() {
+        let texte = "Fait à Lyon, le 18/12/2026";
+        assert_eq!(
+            to_terms(
+                texte,
+                &[entite_sur(texte, "PERSON", "Fait"), entite_sur(texte, "LOCATION", "Lyon")]
+            ),
+            vec![("LOC".to_string(), "Lyon".to_string())]
+        );
+        // Dans un nom complet, le mot ne protège personne : le nom est masqué.
+        let texte = "Madame Julie Fait";
+        assert_eq!(
+            to_terms(texte, &[entite_sur(texte, "PERSON", "Julie Fait")]),
+            vec![("PERSON".to_string(), "Julie Fait".to_string())]
+        );
+    }
+
+    /// La forme juridique reste hors du jeton : avec ou sans elle, la société
+    /// garde le même.
+    #[test]
+    fn une_organisation_perd_sa_forme_juridique() {
+        let texte = "contrat avec Atelier Morel SAS";
+        assert_eq!(
+            to_terms(texte, &[entite_sur(texte, "ORGANIZATION", "Atelier Morel SAS")]),
+            org("Atelier Morel")
+        );
+        let texte = "Acme, Inc.";
+        assert_eq!(
+            to_terms(texte, &[entite_sur(texte, "ORGANIZATION", "Acme, Inc")]),
+            org("Acme")
         );
     }
 
@@ -737,7 +925,7 @@ mod tests {
         let texte = "terms & Sons LLC";
         assert_eq!(
             to_terms(texte, &[entite_sur(texte, "ORGANIZATION", "LLC")]),
-            org("Sons LLC")
+            org("Sons")
         );
     }
 

@@ -82,6 +82,8 @@ const STOP: &[&str] = &[
     // Mots de situation : « 2 chemin de la Croix, pres de Nantes » s'arrête
     // avant « pres », sinon l'adresse avale la ville et le commentaire.
     "pres", "proche", "loin", "autour", "environ", "via", "face",
+    // Renvois d'un acte : « 8 avenue Victor Hugo ci-après « le Bailleur » ».
+    "ci-apres", "ci-dessus", "ci-dessous", "ci-contre", "ci-joint", "ci-jointe", "dit", "dite",
 ];
 
 /// Nom de voie : « boulevard de la Croix Rousse Nord » en fait trois pleins.
@@ -109,17 +111,23 @@ pub fn trouver(text: &str) -> Vec<(usize, usize)> {
 
 /// Fin de l'adresse dont l'ancre s'arrête à `apres_ancre`.
 fn etendre(text: &str, apres_ancre: usize) -> usize {
-    let fin_voie = mots_de_lieu(text, apres_ancre, MAX_MOTS_VOIE);
+    let fin_voie = mots_de_lieu(text, apres_ancre, MAX_MOTS_VOIE, false);
     match CODE_POSTAL.find(&text[fin_voie..]) {
         // 5 = le code postal sans séparateur, donc collé : ce n'en est pas un.
-        Some(m) if m.end() > 5 => mots_de_lieu(text, fin_voie + m.end(), MAX_MOTS_COMMUNE),
+        Some(m) if m.end() > 5 => mots_de_lieu(text, fin_voie + m.end(), MAX_MOTS_COMMUNE, true),
         _ => fin_voie,
     }
 }
 
 /// Étend `depuis` sur au plus `max` mots pleins d'un nom de lieu, et renvoie la
 /// fin du dernier mot plein retenu (donc `depuis` si aucun ne convient).
-fn mots_de_lieu(text: &str, depuis: usize, max: usize) -> usize {
+///
+/// Avec `commune`, une virgule termine le lieu : après « 69002 Lyon », elle
+/// ouvre la suite de la phrase (« , ci-après « la partie divulgatrice » »,
+/// « , représentée par… »), qu'une adresse avalait jusqu'ici dans son jeton
+/// (mesuré sur un accord de confidentialité le 18/12/2026). Dans le nom de la
+/// voie, la virgule reste admise : « 12, rue des Lilas ».
+fn mots_de_lieu(text: &str, depuis: usize, max: usize, commune: bool) -> usize {
     let mut fin = depuis;
     let mut curseur = depuis;
     let mut mots = 0;
@@ -131,6 +139,9 @@ fn mots_de_lieu(text: &str, depuis: usize, max: usize) -> usize {
         else {
             break;
         };
+        if commune && text[curseur..curseur + saut].contains(',') {
+            break;
+        }
         let debut_mot = curseur + saut;
         let mot = mot_a(text, debut_mot);
         if mot.is_empty() || colle_a_un_identifiant(text, debut_mot + mot.len()) {
@@ -225,6 +236,25 @@ mod tests {
         assert_eq!(
             trouvees("12 rue des Lilas\n75011 Paris Cedex"),
             vec!["12 rue des Lilas\n75011 Paris Cedex"]
+        );
+    }
+
+    /// Le cas du 18/12/2026 : l'adresse d'une partie à un acte avalait le
+    /// renvoi qui la suit, « , ci-après », dans `[ADDRESS_1]`.
+    #[test]
+    fn la_commune_s_arrete_a_la_virgule_qui_la_suit() {
+        assert_eq!(
+            trouvees("Durand & Fils SARL, 14 rue de la République, 69002 Lyon, ci-après « la partie divulgatrice »"),
+            vec!["14 rue de la République, 69002 Lyon"]
+        );
+        assert_eq!(
+            trouvees("8 avenue Victor Hugo, 33000 Bordeaux, représentée par Mme Durand"),
+            vec!["8 avenue Victor Hugo, 33000 Bordeaux"]
+        );
+        // Sans code postal, le renvoi arrête aussi le nom de la voie.
+        assert_eq!(
+            trouvees("sise 8 avenue Victor Hugo ci-après le Siège"),
+            vec!["8 avenue Victor Hugo"]
         );
     }
 

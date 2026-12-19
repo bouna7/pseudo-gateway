@@ -38,8 +38,12 @@ const MOTS_OUTILS: &[&str] = &[
     "ma", "mes", "ton", "ta", "tes", "son", "sa", "ses", "notre", "nos", "votre", "vos", "le",
     "la", "les", "un", "une", "des", "du", "de", "au", "aux", "et", "ou", "mais", "donc", "ni",
     "car", "que", "qui", "quoi", "dont", "en", "dans", "sur", "sous", "par", "pour", "avec",
-    "sans", "chez", "vers", "oui", "non", "bonjour", "bonsoir", "salut", "merci", "cordialement",
+    "sans", "chez", "vers", "entre", "contre", "selon", "avant", "apres", "depuis", "puis",
+    "soit", "ainsi", "oui", "non", "bonjour", "bonsoir", "salut", "merci", "cordialement",
     "madame", "monsieur", "mademoiselle", "mme", "mlle", "mr", "mrs", "ms",
+    // Titres et clôture d'un acte : « Signature / Fait à Lyon, le… » sortait
+    // en « [PERSON_3] à [LOC_1] » (constaté en production le 18/12/2026).
+    "fait", "signature", "signatures", "objet", "duree", "accord", "confidentialite",
     // anglais
     "you", "he", "she", "it", "we", "they", "him", "her", "us", "them", "my", "your", "his",
     "its", "our", "their", "mine", "yours", "this", "that", "these", "those", "the", "an", "and",
@@ -80,9 +84,12 @@ const COMPTABLES: &[&str] = &[
 /// la société restait en clair et son suffixe devenait `[ORG_20]` (constaté le
 /// 07/12/2026). « Brightwood Inc » détecté d'un seul tenant reste masqué :
 /// « brightwood » n'est dans aucune liste.
+///
+/// Écrite après un nom, elle signale au contraire une société que le modèle
+/// peut ignorer tout à fait : voir `ner::societes`.
 const FORMES_JURIDIQUES: &[&str] = &[
     "inc", "llc", "ltd", "corp", "co", "plc", "llp", "gmbh", "sas", "sasu", "sarl", "eurl",
-    "sci", "snc", "srl", "bv", "ag",
+    "sci", "snc", "srl", "bv", "ag", "sa", "selarl", "selas", "scp", "scop", "gie",
 ];
 
 /// Mots génériques d'une raison sociale : ils décrivent une activité, ils ne
@@ -202,6 +209,7 @@ static FACTURE_OU_NOM: Lazy<HashSet<&'static str>> =
     Lazy::new(|| ensemble(&[COMPTABLES_AUSSI_DES_NOMS]));
 static RAISON_SOCIALE: Lazy<HashSet<&'static str>> =
     Lazy::new(|| ensemble(&[FORMES_JURIDIQUES, MOTS_DE_RAISON_SOCIALE]));
+static FORMES: Lazy<HashSet<&'static str>> = Lazy::new(|| ensemble(&[FORMES_JURIDIQUES]));
 static CODES: Lazy<HashSet<&'static str>> = Lazy::new(|| ensemble(&[DEVISES_ISO, ETATS]));
 static TITRES: Lazy<HashSet<&'static str>> = Lazy::new(|| ensemble(&[CIVILITES]));
 
@@ -247,6 +255,41 @@ pub fn est_un_suffixe_de_societe(value: &str) -> bool {
     vus > 0
 }
 
+/// Dit si `mot` est une forme juridique écrite comme telle dans un texte :
+/// « SAS », « SARL », « Inc », « GmbH ». Une forme de deux lettres doit être
+/// en capitales — « sa », « co » sont d'abord des mots ordinaires.
+pub fn est_une_forme_juridique_ecrite(mot: &str) -> bool {
+    if !FORMES.contains(normalize::base(mot).as_str()) {
+        return false;
+    }
+    let capitales = mot.chars().all(|c| !c.is_lowercase());
+    let initiale = mot.chars().next().is_some_and(char::is_uppercase);
+    capitales || (initiale && mot.chars().count() >= 3)
+}
+
+/// Retire la forme juridique qui termine le nom d'une organisation :
+/// « Atelier Morel SAS » rend « Atelier Morel », « Acme, Inc. » rend « Acme ».
+/// Une valeur faite de la seule forme est rendue telle quelle.
+///
+/// # Pourquoi
+///
+/// Comme pour les civilités ([`sans_civilite`]) : deux valeurs ne partagent un
+/// jeton que si elles s'écrivent pareil. Un acte écrit « Atelier Morel SAS »
+/// en tête et « Atelier Morel » ensuite ; la question de l'utilisateur, plus
+/// souvent encore, omet la forme. La forme juridique ne désigne personne :
+/// elle reste en clair, et le modèle lit « [ORG_2] SAS ».
+pub fn sans_forme_juridique(value: &str) -> &str {
+    let v = value.trim_end_matches(|c: char| c == '.' || c.is_whitespace());
+    let Some((avant, dernier)) = v.rsplit_once(char::is_whitespace) else {
+        return value;
+    };
+    if !FORMES.contains(normalize::base(dernier).as_str()) {
+        return value;
+    }
+    let avant = avant.trim_end_matches(|c: char| c == ',' || c.is_whitespace());
+    if avant.is_empty() { value } else { avant }
+}
+
 /// Dit si un mot est une civilité ou un titre. « M. » n'est reconnu qu'avec son
 /// point : un « M » isolé est une initiale, pas « Monsieur ».
 fn est_une_civilite(mot: &str) -> bool {
@@ -290,6 +333,28 @@ pub fn sans_civilite(value: &str) -> &str {
     }
 }
 
+const MOIS: &[&str] = &[
+    "janvier", "fevrier", "mars", "avril", "mai", "juin", "juillet", "aout", "septembre",
+    "octobre", "novembre", "decembre",
+];
+
+/// Dit si `value` n'est faite que de nombres et d'un mois : « 18 décembre
+/// 2026 », « 1er mai ». Le nombre est exigé : « Avril » seul peut être un
+/// prénom, et « Mars » une société.
+fn est_une_date(value: &str) -> bool {
+    let (mut nombre, mut mois) = (false, false);
+    for mot in value.split(|c: char| !c.is_alphanumeric()).filter(|m| !m.is_empty()) {
+        if mot.chars().all(|c| c.is_ascii_digit()) || mot == "1er" {
+            nombre = true;
+        } else if MOIS.contains(&normalize::base(mot).as_str()) {
+            mois = true;
+        } else {
+            return false;
+        }
+    }
+    nombre && mois
+}
+
 /// Dit si une entité rendue par le NER est un faux positif connu, à ne pas
 /// jetonner.
 ///
@@ -302,8 +367,10 @@ pub fn sans_civilite(value: &str) -> &str {
 /// ou une organisation ne tiennent pas en une lettre, alors que « I » — le
 /// pronom anglais — est précisément ce que le modèle français prend pour une
 /// personne.
+///
+/// Une date (« 18 décembre 2026 ») n'est jamais un nom.
 pub fn est_faux_positif(typ: &str, value: &str) -> bool {
-    if value.chars().filter(|c| c.is_alphabetic()).count() < 2 {
+    if value.chars().filter(|c| c.is_alphabetic()).count() < 2 || est_une_date(value) {
         return true;
     }
     mots(value).all(|mot| mot_ecarte(typ, mot))
@@ -426,6 +493,16 @@ mod tests {
         assert!(!est_un_suffixe_de_societe("Brightwood Consulting"));
         assert!(!est_un_suffixe_de_societe("VAT"));
         assert!(!est_un_suffixe_de_societe("€"));
+    }
+
+    #[test]
+    fn une_date_n_est_pas_un_nom() {
+        for valeur in ["18 décembre 2026", "1er mai", "3 AOÛT 2026"] {
+            assert!(est_faux_positif("ORG", valeur), "« {valeur} »");
+        }
+        for valeur in ["Avril", "Mars", "Avril Dupont 2", "12 Martin"] {
+            assert!(!est_faux_positif("PERSON", valeur), "« {valeur} »");
+        }
     }
 
     /// Un sigle technique n'est ni une organisation ni — adouci en « Cdi » par
