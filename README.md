@@ -152,7 +152,9 @@ curl -s https://votre-passerelle/proxy/api.openai.com/v1/chat/completions \
 
 OpenAI reçoit `[PERSON_1] ([EMAIL_1])` ; vous relisez « Marie Dupont ».
 
-En Java (LangChain4j), en Python (SDK OpenAI) ou ailleurs, c'est la même chose :
+En Java (LangChain4j), en Python (SDK OpenAI) ou ailleurs, c'est la même chose
+(pour appeler vous-même les deux endpoints, voir [les clients Python, JavaScript
+et PHP](#intégrer-depuis-python-javascript-ou-php)) :
 
 ```java
 OpenAiChatModel.builder()
@@ -632,6 +634,119 @@ Réglages associés : `DEFAULT_RATE_PER_MIN`, `DEFAULT_MONTHLY_QUOTA`,
 `CORS_ALLOWED_ORIGINS` (appels depuis un navigateur), `ENABLE_DOCS` (doc
 interactive sur `/docs`, spec sur `/openapi.json`), `PUBLIC_BASE_URL`,
 `MAX_BODY_BYTES`, `REQUEST_TIMEOUT_SECS`, `PORT`, `BIND_ADDR`.
+
+## Intégrer depuis Python, JavaScript ou PHP
+
+Le principe est le même dans tous les langages : **masquer** le texte,
+**appeler** votre modèle avec le texte masqué, **restituer** les vraies valeurs
+dans sa réponse. Le modèle ne voit jamais que des jetons.
+
+```
+« Marie Dupont, 06 12 34 56 78 »  ──► pseudonymize ──► « [PERSON_1], [PHONE_1] »
+                                                              │
+                                                         votre modèle
+                                                              │
+« Rappeler Marie Dupont »  ◄── depseudonymize ◄──  « Rappeler [PERSON_1] »
+```
+
+Chaque client tient en **un fichier sans dépendance** : copiez-le dans votre
+projet.
+
+| Langage | Fichier à copier | Version |
+|---|---|---|
+| Python | [`pseudo_gateway.py`](integrations/python/pseudo_gateway.py) | 3.10+ |
+| JavaScript (serveur) | [`pseudo-gateway.mjs`](integrations/javascript/pseudo-gateway.mjs) | Node.js 18+ |
+| PHP | [`PseudoGateway.php`](integrations/php/PseudoGateway.php) | 8.1+, extension curl |
+| Java | [`PseudoGatewayClient.java`](integrations/java/PseudoGatewayClient.java) | 11+ |
+
+Rangez l'adresse et la clé dans l'environnement, jamais dans le code :
+`PGW_URL` (par exemple `https://votre-passerelle`) et `PGW_KEY` (`pgw_…`).
+
+Les exemples s'exécutent tels quels. La fonction qui appelle l'IA y est simulée :
+remplacez son contenu par votre appel à OpenAI, Claude, Mistral ou autre.
+
+### Python
+
+```python
+import os
+from pseudo_gateway import PseudoGateway
+
+def appeler_votre_ia(texte: str) -> str:
+    return f"Résumé : {texte}"  # à remplacer par votre appel
+
+gw = PseudoGateway(os.environ["PGW_URL"], os.environ["PGW_KEY"])
+
+propre = gw.pseudonymize("Marie Dupont (marie@exemple.fr) a signé.")
+print(propre.text)                  # [PERSON_1] ([EMAIL_1]) a signé.
+
+reponse = appeler_votre_ia(propre.text)
+print(gw.depseudonymize(reponse))   # Résumé : Marie Dupont (marie@exemple.fr) a signé.
+```
+
+### JavaScript (Node.js)
+
+```javascript
+import { PseudoGateway } from './pseudo-gateway.mjs';
+
+async function appelerVotreIA(texte) {
+  return `Résumé : ${texte}`; // à remplacer par votre appel
+}
+
+const gw = new PseudoGateway(process.env.PGW_URL, process.env.PGW_KEY);
+
+const propre = await gw.pseudonymize('Marie Dupont (marie@exemple.fr) a signé.');
+console.log(propre.text);                      // [PERSON_1] ([EMAIL_1]) a signé.
+
+const reponse = await appelerVotreIA(propre.text);
+console.log(await gw.depseudonymize(reponse)); // Résumé : Marie Dupont (marie@exemple.fr) a signé.
+```
+
+Enregistrez-le en `.mjs`. **Côté serveur uniquement** : dans une page web, votre
+clé serait lisible par n'importe quel visiteur. Votre page appelle votre serveur,
+et c'est lui qui appelle la passerelle.
+
+### PHP
+
+```php
+<?php
+require 'PseudoGateway.php';
+
+function appelerVotreIA(string $texte): string
+{
+    return "Résumé : $texte"; // à remplacer par votre appel
+}
+
+$gw = new PseudoGateway(getenv('PGW_URL'), getenv('PGW_KEY'));
+
+$propre = $gw->pseudonymize('Marie Dupont (marie@exemple.fr) a signé.');
+echo $propre->text, "\n";                 // [PERSON_1] ([EMAIL_1]) a signé.
+
+$reponse = appelerVotreIA($propre->text);
+echo $gw->depseudonymize($reponse), "\n"; // Résumé : Marie Dupont (marie@exemple.fr) a signé.
+```
+
+### Options et erreurs
+
+Les trois clients offrent les mêmes options :
+
+| Besoin | Python | JavaScript | PHP |
+|---|---|---|---|
+| Masquer un mot que la détection ignore | `gw.pseudonymize(t, [("PROJET", "Horizon")])` | `gw.pseudonymize(t, [{ type: 'PROJET', value: 'Horizon' }])` | `$gw->pseudonymize($t, [['type' => 'PROJET', 'value' => 'Horizon']])` |
+| Séparer les jetons par dossier | `PseudoGateway(url, cle, tenant_id="dossier-42")` | `new PseudoGateway(url, cle, { tenantId: 'dossier-42' })` | `new PseudoGateway($url, $cle, tenantId: 'dossier-42')` |
+| Erreur à intercepter | `PseudoGatewayError` (`.status`, `.code`) | `PseudoGatewayError` (`.status`, `.code`) | `PseudoGatewayException` (`->status`, `->errorCode`) |
+
+Trois points à respecter :
+
+- **En cas d'erreur, n'envoyez pas le texte d'origine au modèle.** Laissez
+  l'exception interrompre l'appel : un repli sur le texte en clair annulerait la
+  protection au moment où personne ne regarde.
+- **Demandez au modèle de recopier les jetons tels quels**, crochets compris, par
+  exemple dans la consigne système. Un jeton transformé (« Personne 1 ») ne peut
+  plus être restitué.
+- **Restituez avec le même dossier** (`tenant_id`) que celui du masquage.
+
+Au-delà de la limite par minute (`429`), les trois clients attendent le délai
+indiqué par la passerelle puis réessaient, deux fois au plus.
 
 ## Intégration Spring AI
 

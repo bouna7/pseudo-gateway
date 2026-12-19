@@ -5,6 +5,8 @@
 | Fichier | Dépendances | Pour |
 |---|---|---|
 | [`python/pseudo_gateway.py`](python/pseudo_gateway.py) | aucune (bibliothèque standard) | Python 3.10+ |
+| [`javascript/pseudo-gateway.mjs`](javascript/pseudo-gateway.mjs) | aucune (`fetch` intégré) | Node.js 18+, côté serveur |
+| [`php/PseudoGateway.php`](php/PseudoGateway.php) | extension curl | PHP 8.1+ |
 | [`java/PseudoGatewayClient.java`](java/PseudoGatewayClient.java) | aucune (JDK 11+) | Java, hors Spring |
 | [`spring/PseudoGatewayClient.java`](spring/PseudoGatewayClient.java) | Spring 6+ | applications Spring |
 | [`spring/PseudonymizationAdvisor.java`](spring/PseudonymizationAdvisor.java) | Spring AI 1.0+ | brancher la passerelle dans un `ChatClient` |
@@ -21,6 +23,33 @@ reponse = appeler_votre_llm(propre.text)       # le LLM ne voit que des jetons
 print(gw.depseudonymize(reponse))              # les vraies valeurs reviennent
 ```
 
+**JavaScript** (côté serveur : dans une page web, la clé serait publique)
+
+```javascript
+import { PseudoGateway } from './pseudo-gateway.mjs';
+
+const gw = new PseudoGateway('https://votre-domaine', process.env.PGW_KEY);
+
+const propre = await gw.pseudonymize('Marie Dupont (marie@exemple.fr) a signé.');
+const reponse = await appelerVotreLLM(propre.text);
+console.log(await gw.depseudonymize(reponse));
+```
+
+**PHP**
+
+```php
+require 'PseudoGateway.php';
+
+$gw = new PseudoGateway('https://votre-domaine', getenv('PGW_KEY'));
+
+$propre = $gw->pseudonymize('Marie Dupont (marie@exemple.fr) a signé.');
+$reponse = appelerVotreLLM($propre->text);
+echo $gw->depseudonymize($reponse);
+```
+
+Des exemples complets, prêts à exécuter, sont dans le
+[README principal](../README.md#intégrer-depuis-python-javascript-ou-php).
+
 **Java, sans dépendance**
 
 ```bash
@@ -35,11 +64,11 @@ java PseudoGatewayClient https://votre-domaine pgw_votre_cle
    plus fréquent. Demandez-la à l'exploitant de l'instance.
 2. **Les jetons de la réponse n'ont pas de crochets.** `tokens` contient
    `EMAIL_1`, le texte contient `[EMAIL_1]`, et c'est cette forme-là qu'il faut
-   renvoyer à `/v1/depseudonymize`. Les deux clients fournissent `bracketed`
+   renvoyer à `/v1/depseudonymize`. Les clients fournissent `bracketed`
    pour éviter l'erreur.
 3. **Gérez le `429`.** Au-delà du quota ou de la limite par minute, la réponse
-   porte un en-tête `Retry-After`. Le client Python patiente et réessaie ; en
-   Java, `estLimite()` vous le signale.
+   porte un en-tête `Retry-After`. Les clients Python, JavaScript et PHP
+   patientent et réessaient ; en Java, `estLimite()` vous le signale.
 
 ## 1. NER automatique (Presidio)
 
