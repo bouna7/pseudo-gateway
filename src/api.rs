@@ -359,8 +359,9 @@ Protège les données personnelles **avant** qu'elles ne partent vers une IA
 
 Le principe est celui d'un vestiaire : vous déposez les données sensibles, vous
 recevez des jetons numérotés, l'IA travaille sur le texte avec les jetons, et
-vous récupérez les vraies valeurs à la sortie. L'IA ne voit jamais qui sont les
-personnes ; les valeurs réelles restent chiffrées (AES-256-GCM) de notre côté.
+vous récupérez les vraies valeurs à la sortie. L'IA reçoit les jetons à la
+place des données détectées ; les valeurs réelles restent chiffrées
+(AES-256-GCM) de notre côté.
 
 ```text
 "Marie Dupont (marie@exemple.fr) a signé."   ← votre texte

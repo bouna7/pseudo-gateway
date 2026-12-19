@@ -1,4 +1,7 @@
-# Passerelle de pseudonymisation chiffrée (Rust)
+# Pseudon — passerelle de pseudonymisation chiffrée (Rust)
+
+**Pseudon** est le nom du projet ; le dépôt, le binaire et les images Docker
+s'appellent `pseudo-gateway`.
 
 Protège les données sensibles **avant** qu'elles ne partent vers un LLM cloud
 (OpenAI, Anthropic…), tout en gardant le RAG fonctionnel. La passerelle remplace
@@ -21,8 +24,11 @@ Spring AI RAG ◄── /depseudonymize ◄── réponse avec jetons ◄──
                       (Rust)
 ```
 
-Le LLM ne voit jamais les identifiants en clair. Seul le coffre (en mémoire ici)
-détient la correspondance `jeton ↔ valeur réelle`, chiffrée en AES-256-GCM.
+Le LLM reçoit un jeton à la place de chaque donnée **détectée** ; ce que la
+passerelle ne détecte pas part en clair (voir
+[Données détectées automatiquement](#données-détectées-automatiquement)).
+Seul le coffre (en mémoire ici) détient la correspondance
+`jeton ↔ valeur réelle`, chiffrée en AES-256-GCM.
 
 ## Lancer
 
@@ -689,7 +695,7 @@ interactive sur `/docs`, spec sur `/openapi.json`), `PUBLIC_BASE_URL`,
 
 Le principe est le même dans tous les langages : **masquer** le texte,
 **appeler** votre modèle avec le texte masqué, **restituer** les vraies valeurs
-dans sa réponse. Le modèle ne voit jamais que des jetons.
+dans sa réponse. Le modèle reçoit des jetons à la place des données détectées.
 
 ```
 « Marie Dupont, 06 12 34 56 78 »  ──► pseudonymize ──► « [PERSON_1], [PHONE_1] »
