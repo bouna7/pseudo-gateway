@@ -63,7 +63,7 @@ pub async fn analyze(text: &str) -> Result<Vec<PresidioEntity>, reqwest::Error> 
 }
 
 /// Texte témoin de la sonde. Un modèle sain en tire une personne et un lieu ;
-/// aucune des quatre regex de la passerelle ne les reconnaîtrait.
+/// la détection intégrée de la passerelle ne reconnaîtrait ni l'une ni l'autre.
 const TEMOIN: &str = "Jean Martin habite a Lyon";
 
 /// Vérifie que la détection automatique fonctionne vraiment.

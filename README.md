@@ -203,12 +203,15 @@ Deux niveaux de détection :
 
 1. **Regex** (intégré) : EMAIL, IBAN, CARD (carte 16 chiffres), PHONE (format FR,
    national ou `+33`), NIR (numéro de sécurité sociale), ADDRESS (adresse postale
-   française). Ce niveau fonctionne toujours, même avec le binaire seul.
+   française). S'y ajoutent les sociétés dont la forme juridique est écrite
+   (« Atelier Morel SAS », « la SARL Durand »), reconnues sans modèle. Ce
+   niveau fonctionne toujours, même avec le binaire seul.
 2. **NER Presidio** (optionnel) : PERSON, ORG, LOCATION… détectés automatiquement
    si le service Presidio tourne (voir `integrations/ner/`). Lancez-le avec
    `docker compose up -d`. Si Presidio est indisponible, la passerelle continue
-   sans erreur (regex + `custom_terms` seulement) : **les noms de personnes et
-   de sociétés partent alors en clair**, sauf ceux que l'appelant fournit.
+   sans erreur (niveau 1 + `custom_terms` seulement) : **les noms de
+   personnes, les villes et les sociétés sans forme juridique écrite partent
+   alors en clair**, sauf ceux que l'appelant fournit.
 3. **Vos propres termes** (`custom_terms`) : tout ce que vous voulez masquer en
    plus — un nom de projet, un code client, un nom que la détection aurait pu
    manquer. Chaque terme a un `type`, que vous choisissez librement et qui
@@ -329,9 +332,10 @@ Le service `presidio` des deux fichiers est **désactivé par défaut** (profil
 créé par `docker compose` n'amorce jamais son worker gunicorn — son journal
 s'arrête après `Control socket listening`, sans `Booting worker` et sans
 erreur. Le port écoute, aucune requête n'est servie, et la passerelle retombe
-**en silence** sur ses quatre regex : e-mails, téléphones, IBAN et cartes sont
-masqués, mais les noms, les villes et les organisations partent en clair au
-modèle. Deux fuites de ce genre ont duré 2 h 45 et 45 min.
+**en silence** sur sa seule détection intégrée : e-mails, téléphones, IBAN,
+cartes, numéros de sécurité sociale, adresses postales et sociétés à forme
+juridique écrite restent masqués, mais les noms de personnes, les villes et les
+autres organisations partent en clair au modèle. Deux fuites de ce genre ont duré 2 h 45 et 45 min.
 
 Le même conteneur, la même image et la même variable d'environnement lancés par
 `docker run` servent correctement — vérifié six fois, en faisant varier l'image,
@@ -442,7 +446,7 @@ clé (`ALLOW_INSECURE=true` pour passer outre en local).
 | 6 | `/admin/*` réservé à votre réseau, ou `ADMIN_API_KEY` longue et tournée régulièrement | Ces routes créent des comptes et des clés |
 | 7 | `ENABLE_DOCS=false` et `ENABLE_ADMIN_UI=false` si vous ne publiez ni la documentation ni la console | Hors des fichiers compose de ce dépôt, les deux sont ouvertes par défaut |
 | 8 | Sauvegarde de Redis **et** des clés de chiffrement | Les blobs sans leur clé sont irrécupérables |
-| 9 | `GET /health/ner` répond **200** après chaque déploiement | `/health` répond « ok » même avec un NER mort : seuls les e-mails et les téléphones seraient masqués, les noms partiraient en clair |
+| 9 | `GET /health/ner` répond **200** après chaque déploiement | `/health` répond « ok » même avec un NER mort : seule la détection intégrée (e-mail, téléphone, IBAN, carte, NIR, adresse, société à forme juridique écrite) masquerait encore, les noms de personnes et les villes partiraient en clair |
 | 10 | Un `tenant_id` par utilisateur ou par dossier, si l'application a plusieurs utilisateurs | Dans un espace partagé, chacun peut faire restituer les jetons des autres — voir [à chacun son espace de jetons](#plusieurs-utilisateurs--à-chacun-son-espace-de-jetons) |
 | 11 | `PROXY_ALLOWED_HOSTS` réduit aux fournisseurs utilisés, sans `localhost` (`none` si le proxy ne sert pas) | Par défaut, tout détenteur d'une clé peut joindre les services locaux de la machine par le proxy |
 
@@ -552,7 +556,7 @@ répond alors plus rien. Les fichiers compose de production de ce dépôt
 réglage contraire. Après toute modification du `.env`, relancez le service
 (`docker compose up -d`, ou relancez le binaire).
 Sans Redis ni Presidio, le service démarre quand même : coffre en mémoire et
-détection par regex seule (e-mail, téléphone, IBAN, carte, numéro de sécurité sociale), sans les noms.
+détection intégrée seule (e-mail, téléphone, IBAN, carte, numéro de sécurité sociale, adresse postale, société à forme juridique écrite), sans les noms de personnes ni les villes.
 
 > Le dépôt et les paquets GHCR doivent être **publics** pour que ces URL
 > fonctionnent sans authentification (GitHub → Packages → *Change visibility*).

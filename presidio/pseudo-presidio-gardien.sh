@@ -31,5 +31,5 @@ if docker exec "$NOM" curl -sf -m 10 -X POST localhost:3000/analyze \
 fi
 
 echo "Presidio ne détecte rien : conteneur « $NOM » absent, arrêté ou muet."
-echo "Les noms, villes et organisations partaient en clair. On le repose."
+echo "Les noms de personnes, les villes et la plupart des organisations partaient en clair. On le repose."
 exec "$ici/presidio-autonome.sh"

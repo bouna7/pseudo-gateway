@@ -23,8 +23,8 @@ services:
   # NER (noms, lieux, organisations) — Microsoft Presidio, en local sur le VPS
   # (aucune donnée ne sort : conforme au positionnement EU/RGPD).
   #
-  # SANS ce conteneur, la passerelle fonctionne en repli regex seul
-  # (EMAIL/PHONE/IBAN/CARD) et logue « NER (Presidio) indisponible » à chaque
+  # SANS ce conteneur, la passerelle fonctionne sur sa seule détection intégrée
+  # (EMAIL/PHONE/IBAN/CARD/NIR/ADDRESS, sociétés à forme juridique écrite) et logue « NER (Presidio) indisponible » à chaque
   # appel : les NOMS et VILLES partent en clair au LLM — c'était le cas en
   # prod depuis le début (constaté le 2026-07-18 via l'aperçu confidentialité).
   #
@@ -43,8 +43,9 @@ services:
   # conteneur presidio **créé par compose** n'amorce jamais son worker
   # gunicorn. Le journal s'arrête après `Control socket listening`, sans
   # `Booting worker`, sans erreur : le master écoute, rien n'est jamais servi,
-  # et la passerelle retombe en silence sur ses quatre regex — les noms, les
-  # villes et les organisations partent alors EN CLAIR au modèle. 2 h 45 de
+  # et la passerelle retombe en silence sur sa seule détection intégrée — les
+  # noms de personnes, les villes et la plupart des organisations partent alors
+  # EN CLAIR au modèle. 2 h 45 de
   # fuite ce jour-là, et 45 min le 2026-07-18.
   #
   # Le même conteneur, la même image et la même variable lancés par

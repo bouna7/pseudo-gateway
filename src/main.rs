@@ -648,8 +648,9 @@ async fn sonde_ner_au_demarrage() {
     }
     tracing::error!(
         raison = %derniere,
-        "DÉTECTION AUTOMATIQUE HORS SERVICE : seuls e-mails, téléphones, IBAN et \
-         cartes seront masqués. Les noms, villes et organisations partiront EN CLAIR \
-         au modèle. Diagnostic : GET /health/ner"
+        "DÉTECTION AUTOMATIQUE HORS SERVICE : restent masqués e-mails, téléphones, \
+         IBAN, cartes, numéros de sécurité sociale, adresses postales et sociétés à \
+         forme juridique écrite. Les noms de personnes, les villes et les autres \
+         organisations partiront EN CLAIR au modèle. Diagnostic : GET /health/ner"
     );
 }

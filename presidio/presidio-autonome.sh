@@ -4,8 +4,9 @@
 # Pourquoi hors compose : un conteneur presidio créé par `docker compose`
 # n'amorce jamais son worker gunicorn sur le VPS de production — le port
 # écoute, aucune requête n'est servie, et la passerelle retombe en silence sur
-# ses quatre regex : les noms, les villes et les organisations partent EN CLAIR
-# au modèle. Le même conteneur lancé par `docker run` sert correctement
+# sa seule détection intégrée (e-mail, téléphone, IBAN, carte, NIR, adresse,
+# société à forme juridique écrite) : les noms de personnes, les villes et les
+# autres organisations partent EN CLAIR au modèle. Le même conteneur lancé par `docker run` sert correctement
 # (vérifié six fois le 2026-11-11, en faisant varier l'image, le niveau de
 # journal, le réseau, l'attachement des flux et la politique de redémarrage).
 # La cause reste inconnue, et ni `docker restart` ni `compose up
