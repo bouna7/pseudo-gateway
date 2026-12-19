@@ -142,6 +142,12 @@ final class PseudoGateway
             CURLOPT_RETURNTRANSFER => true,
             CURLOPT_TIMEOUT => $this->timeout,
         ];
+        // Sous Windows (WAMP, XAMPP), PHP n'a souvent aucun certificat racine
+        // configuré et refuse toute adresse https : on prend ceux du système.
+        // Possible depuis PHP 8.2 ; avant, renseignez `curl.cainfo` dans php.ini.
+        if (PHP_OS_FAMILY === 'Windows' && !ini_get('curl.cainfo') && defined('CURLSSLOPT_NATIVE_CA')) {
+            $options[CURLOPT_SSL_OPTIONS] = CURLSSLOPT_NATIVE_CA;
+        }
         if ($payload !== null) {
             $headers[] = 'Content-Type: application/json; charset=utf-8';
             $options[CURLOPT_POSTFIELDS] = json_encode(
