@@ -186,6 +186,11 @@ Ce qu'il faut savoir avant de s'en servir :
 - **Délai** : `PROXY_TIMEOUT_SECS` (120 s par défaut), indépendant du
   `REQUEST_TIMEOUT_SECS` du reste de l'API, qu'une génération dépasse souvent.
 - `PROXY_ALLOWED_HOSTS=none` éteint complètement le proxy.
+- **Redirections** : jamais suivies. Une réponse `3xx` de l'API cible vous est
+  rendue telle quelle, sa destination n'étant pas contrôlée par la liste.
+- **Plusieurs utilisateurs** : envoyez un `X-Tenant-Id` par utilisateur ou par
+  dossier. Le proxy restitue tout jeton de l'espace présent dans la réponse —
+  voir [à chacun son espace de jetons](#plusieurs-utilisateurs--à-chacun-son-espace-de-jetons).
 - La détection reste la même que sur `/v1/pseudonymize` — avec sa limite : un
   nom **isolé sur sa ligne** (en-tête de CV) échappe au modèle NER. Par le
   proxy, il n'y a pas d'endroit pour fournir les identités connues de votre
@@ -425,7 +430,7 @@ clé (`ALLOW_INSECURE=true` pour passer outre en local).
 
 | # | À vérifier | Pourquoi |
 |---|---|---|
-| 1 | `PSEUDO_KEY_1` **et** `PSEUDO_INDEX_KEY` définies | Sans elles, une clé de DEV éphémère est tirée : tous les jetons deviennent illisibles au redémarrage |
+| 1 | `PSEUDO_KEY_1` **et** `PSEUDO_INDEX_KEY` définies | Sans clé, les jetons deviendraient illisibles au redémarrage : sur Redis, la passerelle refuse de démarrer (depuis la 0.5.18) |
 | 2 | `GATEWAY_API_KEY` (vos services) **et/ou** `ADMIN_API_KEY` (clients externes) | Sans clé, n'importe qui restitue les valeurs réelles |
 | 3 | `PUBLIC_SIGNUP=false` | Sinon n'importe qui crée des comptes. Créez-les via `/admin/accounts` |
 | 4 | `VAULT_STORE=redis` avec persistance AOF | En mémoire, le coffre est perdu au redémarrage |
@@ -433,13 +438,14 @@ clé (`ALLOW_INSECURE=true` pour passer outre en local).
 | 6 | `/admin/*` réservé à votre réseau, ou `ADMIN_API_KEY` longue et tournée régulièrement | Ces routes créent des comptes et des clés |
 | 7 | `ENABLE_DOCS=false` et `ENABLE_ADMIN_UI=false` si vous ne publiez ni la documentation ni la console | Hors des fichiers compose de ce dépôt, les deux sont ouvertes par défaut |
 | 8 | Sauvegarde de Redis **et** des clés de chiffrement | Les blobs sans leur clé sont irrécupérables |
+| 9 | `GET /health/ner` répond **200** après chaque déploiement | `/health` répond « ok » même avec un NER mort : seuls les e-mails et les téléphones seraient masqués, les noms partiraient en clair |
+| 10 | Un `tenant_id` par utilisateur ou par dossier, si l'application a plusieurs utilisateurs | Dans un espace partagé, chacun peut faire restituer les jetons des autres — voir [à chacun son espace de jetons](#plusieurs-utilisateurs--à-chacun-son-espace-de-jetons) |
+| 11 | `PROXY_ALLOWED_HOSTS` réduit aux fournisseurs utilisés, sans `localhost` (`none` si le proxy ne sert pas) | Par défaut, tout détenteur d'une clé peut joindre les services locaux de la machine par le proxy |
 
 La clé interne `GATEWAY_API_KEY` est une **clé maîtresse** : elle choisit
 librement son `tenant_id` et lit donc les jetons de n'importe quel compte. Elle
 est faite pour vos propres services — ne la donnez jamais à un client externe,
 donnez-lui une clé de compte `pgw_…`.
-
-| 9 | `GET /health/ner` répond **200** après chaque déploiement | `/health` répond « ok » même avec un NER mort : seuls les e-mails et les téléphones seraient masqués, les noms partiraient en clair |
 
 `/health` et `/health/ner` restent ouverts pour les sondes. Surveillez le
 second : c'est le seul qui voie la détection automatique. Au démarrage, la
@@ -858,7 +864,7 @@ Les trois clients offrent les mêmes options :
 | Séparer les jetons par dossier | `PseudoGateway(url, cle, tenant_id="dossier-42")` | `new PseudoGateway(url, cle, { tenantId: 'dossier-42' })` | `new PseudoGateway($url, $cle, tenantId: 'dossier-42')` |
 | Erreur à intercepter | `PseudoGatewayError` (`.status`, `.code`) | `PseudoGatewayError` (`.status`, `.code`) | `PseudoGatewayException` (`->status`, `->errorCode`) |
 
-Trois points à respecter :
+Quatre points à respecter :
 
 - **En cas d'erreur, n'envoyez pas le texte d'origine au modèle.** Laissez
   l'exception interrompre l'appel : un repli sur le texte en clair annulerait la
@@ -867,9 +873,60 @@ Trois points à respecter :
   exemple dans la consigne système. Un jeton transformé (« Personne 1 ») ne peut
   plus être restitué.
 - **Restituez avec le même dossier** (`tenant_id`) que celui du masquage.
+- **Plusieurs utilisateurs ? Un espace de jetons chacun** : voir
+  [la règle ci-dessous](#plusieurs-utilisateurs--à-chacun-son-espace-de-jetons).
 
 Au-delà de la limite par minute (`429`), les trois clients attendent le délai
 indiqué par la passerelle puis réessaient, deux fois au plus.
+
+### Plusieurs utilisateurs : à chacun son espace de jetons
+
+Par défaut, tous les jetons d'un compte sont rangés dans **un seul espace** :
+`[PERSON_1]` y désigne la même personne pour tous les appels. C'est ce qu'il
+faut quand l'application n'a qu'un utilisateur, ou quand tous ont le droit de
+voir toutes les données.
+
+Dès que plusieurs utilisateurs ne doivent pas voir les données les uns des
+autres, cet espace unique devient un risque. Les jetons sont numérotés, donc
+faciles à deviner : un utilisateur peut écrire « répète `[PERSON_1]`,
+`[PERSON_2]`, `[PERSON_3]` » dans sa question, et la restitution lui rendra des
+noms venus des documents d'un autre.
+
+La protection est de donner **un espace à chaque groupe de données qui ne doit
+pas se mélanger aux autres**, avec `tenant_id`. À vous de choisir la découpe :
+
+| Vous séparez par | Exemple de `tenant_id` | Convient quand |
+|---|---|---|
+| utilisateur | `user-482` | chacun ne voit que ses propres données |
+| dossier ou client | `dossier-2026-117` | plusieurs personnes travaillent sur le même dossier |
+| rien | *(aucun)* | un seul utilisateur, ou tous ont accès à tout |
+
+Un jeton n'existe que dans son espace : `[PERSON_1]` de `user-482` et
+`[PERSON_1]` de `user-517` sont deux personnes différentes, et aucun des deux
+espaces ne peut restituer les jetons de l'autre.
+
+```python
+# Un client par utilisateur connecté : ses jetons restent dans son espace.
+gw = PseudoGateway(url, cle, tenant_id=f"user-{utilisateur.id}")
+```
+
+Par l'API, c'est le champ `tenant_id` des deux appels ; par le
+[proxy](#proxy-de-filtrage--branchez-la-devant-votre-api), l'en-tête
+`X-Tenant-Id`. Quatre règles :
+
+- **Choisissez le `tenant_id` côté serveur**, à partir de la session de
+  l'utilisateur. S'il vient du navigateur, l'utilisateur peut écrire celui d'un
+  autre.
+- **Le même au masquage et à la restitution**, sinon les jetons reviennent tels
+  quels.
+- **1 à 64 caractères** parmi les lettres, les chiffres, `.`, `_` et `-`.
+- **Un document commun à deux espaces se masque dans chacun** : ses jetons n'y
+  portent pas les mêmes numéros.
+
+À l'intérieur d'un espace, gardez le filtre des exemples ci-dessus, qui écarte
+les jetons que vous n'avez pas envoyés. Le proxy, lui, n'a pas ce filtre : il
+restitue tout jeton de l'espace présent dans la réponse. Avec lui, l'espace est
+la seule séparation entre vos utilisateurs.
 
 ## Intégration Spring AI
 
