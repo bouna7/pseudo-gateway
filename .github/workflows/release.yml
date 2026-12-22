@@ -1,5 +1,6 @@
 # Distribution « partout » : pousser un tag `vX.Y.Z` produit
-#   - les binaires Linux / Windows / macOS (x86_64 + ARM64) dans une Release GitHub ;
+#   - les binaires Linux / Windows / macOS (x86_64 + ARM64) dans une Release GitHub
+#     (ceux de macOS peuvent arriver après coup, cf. `github-release`) ;
 #   - l'image multi-arch ghcr.io/<owner>/pseudo-gateway (amd64 + arm64) ;
 #   - l'image NER ghcr.io/<owner>/pseudo-gateway-presidio (amd64 + arm64).
 #
@@ -108,11 +109,16 @@ jobs:
           name: bin-x86_64-apple-darwin
           path: dist/pseudo-gateway-x86_64-apple-darwin.tar.gz
 
-  # La Release attend TOUS les binaires, macOS compris : elle ne paraît
-  # qu'entière. Si macOS manque, « Re-run failed jobs » la complète.
+  # La Release attend la fin de la tâche macOS, mais plus sa réussite : le
+  # 22/12/2026, la 0.5.21 est restée sans Release après trois essais, GitHub
+  # n'ayant attribué aucune machine macOS (« not acquired by Runner »). Elle
+  # paraît donc avec les binaires Linux et Windows dès qu'ils sont là, et
+  # signale ceux de macOS s'ils manquent ; « Re-run failed jobs » les ajoute
+  # ensuite à la même Release. `always()` est nécessaire : sans lui, une tâche
+  # dont un prérequis a échoué est sautée.
   github-release:
     needs: [binaries, binaries-macos]
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: always() && startsWith(github.ref, 'refs/tags/v') && needs.binaries.result == 'success'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -126,6 +132,9 @@ jobs:
           cp install.sh install.ps1 dist/
           cp deploy/docker-compose.yml dist/docker-compose.yml
           cp .env.example dist/env.example
+          if ! ls dist/pseudo-gateway-*-apple-darwin.tar.gz > /dev/null 2>&1; then
+            echo "::warning::Release publiée sans les binaires macOS : relancer « Re-run failed jobs » pour les ajouter."
+          fi
           cd dist && sha256sum * > SHA256SUMS
       - uses: softprops/action-gh-release@v2
         with:
