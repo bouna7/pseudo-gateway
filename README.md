@@ -211,6 +211,14 @@ Ce qu'il faut savoir avant de s'en servir :
   réencodées : une valeur portant un guillemet ou un saut de ligne laisse
   l'événement lisible. Un jeton que le fournisseur répartit sur plusieurs
   événements (`[PERSON` puis `_1]`) est recollé avant restitution.
+- **JSON rangé dans une chaîne** (arguments d'un appel d'outil, réponse
+  demandée en JSON) : à l'aller, chaque chaîne du document (noms de champ et
+  valeurs) est masquée à part, sans toucher à son écriture ; au retour, les
+  valeurs y sont restituées échappées, pour que le document reste lisible. En
+  flux, cela vaut pour les arguments d'appel d'outil (`arguments`,
+  `partial_json`, `…_arguments.delta`) ; une réponse JSON diffusée par
+  fragments dans le texte de la réponse y est restituée comme du texte.
+  Au-delà de 500 chaînes, un document imbriqué est masqué d'un bloc.
 - **Cibles joignables** : liste fermée (`PROXY_ALLOWED_HOSTS`), par défaut les
   API publiques de modèles et la boucle locale. Les adresses internes restent
   refusées même en mode `*` — sans quoi la passerelle servirait de relais vers

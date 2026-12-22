@@ -349,6 +349,13 @@ fn mot_entier(text: &str, start: usize, end: usize) -> bool {
         && !colle(valeur.chars().next_back(), text[end..].chars().next())
 }
 
+/// Écrit une valeur comme le contenu d'une chaîne JSON, sans ses guillemets.
+fn contenu_de_chaine_json(valeur: &str) -> String {
+    // `to_string` d'une chaîne ne peut pas échouer ; le repli garde la valeur.
+    let chaine = serde_json::to_string(valeur).unwrap_or_else(|_| format!("\"{valeur}\""));
+    chaine[1..chaine.len() - 1].to_string()
+}
+
 /// Résultat détaillé d'une restitution.
 ///
 /// `non_resolus` est la part de vérité qui manquait : un jeton qu'aucune entrée
@@ -826,6 +833,19 @@ impl Vault {
         Ok(self.depseudonymize_detaille(tenant, text).await?.texte)
     }
 
+    /// Comme [`Vault::depseudonymize`], pour un texte qui est lui-même du JSON
+    /// (ou un fragment de JSON) : chaque valeur est écrite comme le contenu
+    /// d'une chaîne JSON, guillemets, barres obliques inverses et sauts de
+    /// ligne échappés.
+    ///
+    /// Les arguments d'un appel d'outil arrivent ainsi, du JSON rangé dans une
+    /// chaîne. Un jeton ne peut s'y trouver que dans une chaîne — hors d'une
+    /// chaîne, `[PERSON_1]` ne serait pas du JSON — donc la valeur échappée y
+    /// est toujours à sa place, et le document reste lisible.
+    pub async fn depseudonymize_json(&self, tenant: &str, text: &str) -> Result<String, VaultError> {
+        Ok(self.restituer(tenant, text, true).await?.texte)
+    }
+
     /// Valeur réelle d'un jeton de cet espace, ou `None` s'il n'existe pas ou
     /// ne se déchiffre plus.
     async fn valeur(&self, tenant: &str, token: &str) -> Result<Option<String>, VaultError> {
@@ -861,6 +881,17 @@ impl Vault {
         &self,
         tenant: &str,
         text: &str,
+    ) -> Result<Restitution, VaultError> {
+        self.restituer(tenant, text, false).await
+    }
+
+    /// Restitution commune. `en_json` : le texte est du JSON, les valeurs y
+    /// sont écrites échappées (voir [`Vault::depseudonymize_json`]).
+    async fn restituer(
+        &self,
+        tenant: &str,
+        text: &str,
+        en_json: bool,
     ) -> Result<Restitution, VaultError> {
         let mut result = String::with_capacity(text.len());
         let mut resolus = 0usize;
@@ -899,7 +930,11 @@ impl Vault {
             };
             if let Some(valeur) = valeur {
                 result.push_str(&text[last..whole.start()]);
-                result.push_str(&valeur);
+                if en_json {
+                    result.push_str(&contenu_de_chaine_json(&valeur));
+                } else {
+                    result.push_str(&valeur);
+                }
                 last = whole.end();
                 resolus += 1;
                 continue;
@@ -1514,6 +1549,31 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(clean, "Ecrire a [EMAIL_1] ou au [PHONE_1]");
+    }
+
+    /// Dans un texte qui est du JSON, la valeur est écrite comme le contenu
+    /// d'une chaîne : le document reste lisible, et sa lecture rend la valeur
+    /// exacte. Ailleurs, rien ne change.
+    #[tokio::test]
+    async fn une_valeur_restituee_dans_du_json_y_est_echappee() {
+        let v = vault();
+        let valeur = "SCI \"Les Lilas\" \\ Nord\n\tétage 2";
+        let terme = CustomTerm {
+            value: valeur.to_string(),
+            typ: "ORG".to_string(),
+        };
+        let (masque, _) = v.pseudonymize("t", &format!("Client : {valeur}."), &[terme]).await.unwrap();
+        assert_eq!(masque, "Client : [ORG_1].");
+
+        let json = r#"{"client": "[ORG_1]", "inconnu": "[ORG_9]"}"#;
+        let rendu = v.depseudonymize_json("t", json).await.unwrap();
+        let document: serde_json::Value = serde_json::from_str(&rendu).expect(&rendu);
+        assert_eq!(document["client"], valeur);
+        assert_eq!(document["inconnu"], "[ORG_9]");
+        // Les accents ne sont pas des caractères à échapper.
+        assert!(rendu.contains("étage 2"), "{rendu}");
+
+        assert_eq!(v.depseudonymize("t", "[ORG_1]").await.unwrap(), valeur);
     }
 
     #[tokio::test]

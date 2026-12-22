@@ -1229,6 +1229,266 @@ mod tests {
         );
     }
 
+    /// Deux valeurs qui ne s'écrivent pas telles quelles dans une chaîne JSON :
+    /// une raison sociale à guillemets et barre oblique inverse (`[ORG_1]`), une
+    /// adresse sur deux lignes (`[ADDRESS_1]`).
+    const SOCIETE: &str = r#"SCI "Les Lilas" \ Nord"#;
+    const ADRESSE: &str = "12 rue des Lilas\n75011 Paris Cedex";
+
+    async fn valeurs_delicates(app: &Router, cle: &str) {
+        std::env::set_var("PRESIDIO_URL", "http://127.0.0.1:1");
+        let (s, p) = call(
+            app,
+            "POST",
+            "/v1/pseudonymize",
+            Some(("x-api-key", cle)),
+            json!({
+                "text": format!("Contrat avec {SOCIETE}, au {ADRESSE}"),
+                "custom_terms": [{"type": "ORG", "value": SOCIETE}]
+            }),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(p["text"], "Contrat avec [ORG_1], au [ADDRESS_1]");
+    }
+
+    /// Fait répondre `reponse` par une fausse API et renvoie ce que l'appelant
+    /// reçoit du proxy.
+    async fn reponse_par_le_proxy(app: &Router, cle: &str, reponse: Value) -> Value {
+        let port = cible(Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let reponse = reponse.clone();
+                async move { Json(reponse) }
+            }),
+        ))
+        .await;
+        let requete = Request::builder()
+            .method("POST")
+            .uri(format!("/proxy/127.0.0.1:{port}/v1/chat/completions"))
+            .header("content-type", "application/json")
+            .header("x-api-key", cle)
+            .body(Body::from(json!({"messages": []}).to_string()))
+            .unwrap();
+        let r = app.clone().oneshot(requete).await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        serde_json::from_slice(&to_bytes(r.into_body(), usize::MAX).await.unwrap()).unwrap()
+    }
+
+    /// Les arguments d'un appel d'outil sont du JSON rangé dans une chaîne :
+    /// l'appelant les relit avec un second `JSON.parse`. Une valeur restituée
+    /// telle quelle y ferme la chaîne (guillemet) ou y pose un caractère
+    /// interdit (saut de ligne), et l'appel d'outil devient illisible.
+    #[tokio::test]
+    async fn proxy_restitue_les_arguments_d_un_appel_d_outil_en_json_valide() {
+        let app = app(state(0));
+        let cle = compte(&app).await;
+        valeurs_delicates(&app, &cle).await;
+
+        let recu = reponse_par_le_proxy(
+            &app,
+            &cle,
+            json!({"choices": [{"message": {"role": "assistant", "tool_calls": [{
+                "id": "call_1",
+                "type": "function",
+                "function": {
+                    "name": "creer_contrat",
+                    "arguments": r#"{"societe": "[ORG_1]", "adresse": "[ADDRESS_1]", "note": "ligne 1\nligne 2"}"#
+                }
+            }]}}]}),
+        )
+        .await;
+        let brut = recu["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"]
+            .as_str()
+            .unwrap();
+        let arguments: Value = serde_json::from_str(brut)
+            .unwrap_or_else(|e| panic!("arguments illisibles ({e}) : {brut}"));
+        assert_eq!(
+            arguments,
+            json!({"societe": SOCIETE, "adresse": ADRESSE, "note": "ligne 1\nligne 2"})
+        );
+    }
+
+    /// Même chose pour une réponse demandée en JSON (`response_format`) : le
+    /// texte de la réponse est un document que l'appelant va analyser.
+    #[tokio::test]
+    async fn proxy_restitue_une_reponse_en_json_sans_la_casser() {
+        let app = app(state(0));
+        let cle = compte(&app).await;
+        valeurs_delicates(&app, &cle).await;
+
+        let recu = reponse_par_le_proxy(
+            &app,
+            &cle,
+            json!({"choices": [
+                {"message": {"role": "assistant", "content": r#"{"societe": "[ORG_1]", "sieges": ["[ADDRESS_1]"]}"#}},
+                // Un texte ordinaire, lui, reçoit la valeur telle qu'elle est :
+                // commencer par un jeton n'en fait pas un tableau JSON.
+                {"message": {"role": "assistant", "content": "[ORG_1] est domiciliée au [ADDRESS_1]."}}
+            ]}),
+        )
+        .await;
+        let brut = recu["choices"][0]["message"]["content"].as_str().unwrap();
+        let document: Value = serde_json::from_str(brut)
+            .unwrap_or_else(|e| panic!("réponse JSON illisible ({e}) : {brut}"));
+        assert_eq!(document, json!({"societe": SOCIETE, "sieges": [ADRESSE]}));
+        assert_eq!(
+            recu["choices"][1]["message"]["content"],
+            format!("{SOCIETE} est domiciliée au {ADRESSE}.")
+        );
+    }
+
+    /// Relit un flux comme un client : chaque ligne `data:` est du JSON, et
+    /// `fragment` dit où chaque événement range son morceau d'arguments.
+    fn arguments_du_flux(recu: &str, fragment: impl Fn(&Value) -> Option<&str>) -> String {
+        let mut arguments = String::new();
+        for ligne in recu.lines() {
+            let Some(charge) = ligne.strip_prefix("data:").map(str::trim_start) else {
+                assert!(
+                    ligne.is_empty() || ligne.starts_with("event:"),
+                    "ligne hors du format SSE : {ligne:?}\nflux : {recu:?}"
+                );
+                continue;
+            };
+            if charge == "[DONE]" {
+                continue;
+            }
+            let evenement: Value = serde_json::from_str(charge)
+                .unwrap_or_else(|e| panic!("ligne data: non JSON ({e}) : {ligne:?}"));
+            if let Some(morceau) = fragment(&evenement) {
+                arguments.push_str(morceau);
+            }
+        }
+        arguments
+    }
+
+    /// En flux, les arguments arrivent par fragments de JSON, jetons coupés
+    /// compris : aucun fragment ne s'analyse seul, c'est leur suite qui doit
+    /// former un document valide.
+    #[tokio::test]
+    async fn proxy_flux_sse_restitue_les_arguments_d_un_appel_d_outil() {
+        let app = app(state(0));
+        let cle = compte(&app).await;
+        valeurs_delicates(&app, &cle).await;
+
+        let morceau = |arguments: &str| {
+            format!(
+                "data: {}\n\n",
+                json!({"choices": [{"index": 0, "delta": {"tool_calls": [
+                    {"index": 0, "function": {"arguments": arguments}}
+                ]}}]})
+            )
+        };
+        let mut flux = vec![format!(
+            "data: {}\n\n",
+            json!({"choices": [{"index": 0, "delta": {"role": "assistant", "tool_calls": [
+                {"index": 0, "id": "call_1", "type": "function",
+                 "function": {"name": "creer_contrat", "arguments": ""}}
+            ]}}]})
+        )];
+        for fragment in [
+            r#"{"societe": "["#,
+            "ORG",
+            "_1",
+            r#"]", "adresse": "[ADDRESS_1]", "#,
+            r#""note": "ligne 1\nligne 2"}"#,
+        ] {
+            flux.push(morceau(fragment));
+        }
+        flux.push("data: [DONE]\n\n".into());
+
+        let recu = flux_par_le_proxy(&app, &cle, flux).await;
+        let brut = arguments_du_flux(&recu, |e| {
+            e["choices"][0]["delta"]["tool_calls"][0]["function"]["arguments"].as_str()
+        });
+        let arguments: Value = serde_json::from_str(&brut)
+            .unwrap_or_else(|e| panic!("arguments illisibles ({e}) : {brut}"));
+        assert_eq!(
+            arguments,
+            json!({"societe": SOCIETE, "adresse": ADRESSE, "note": "ligne 1\nligne 2"})
+        );
+    }
+
+    /// Le même flux au format d'Anthropic (`input_json_delta`) et à celui de
+    /// l'API Responses d'OpenAI (`function_call_arguments.delta`).
+    #[tokio::test]
+    async fn proxy_flux_sse_restitue_les_arguments_des_autres_formats() {
+        let app = app(state(0));
+        let cle = compte(&app).await;
+        valeurs_delicates(&app, &cle).await;
+        let fragments = [r#"{"societe": "[ORG"#, r#"_1]", "adresse": "[ADDRESS_1]"}"#];
+        let attendu = json!({"societe": SOCIETE, "adresse": ADRESSE});
+
+        let anthropic = fragments
+            .iter()
+            .map(|f| {
+                format!(
+                    "event: content_block_delta\ndata: {}\n\n",
+                    json!({"type": "content_block_delta", "index": 1,
+                           "delta": {"type": "input_json_delta", "partial_json": f}})
+                )
+            })
+            .collect();
+        let recu = flux_par_le_proxy(&app, &cle, anthropic).await;
+        let brut = arguments_du_flux(&recu, |e| e["delta"]["partial_json"].as_str());
+        let arguments: Value = serde_json::from_str(&brut)
+            .unwrap_or_else(|e| panic!("Anthropic, arguments illisibles ({e}) : {brut}"));
+        assert_eq!(arguments, attendu);
+
+        let responses = fragments
+            .iter()
+            .map(|f| {
+                format!(
+                    "event: response.function_call_arguments.delta\ndata: {}\n\n",
+                    json!({"type": "response.function_call_arguments.delta",
+                           "item_id": "fc_1", "output_index": 0, "delta": f})
+                )
+            })
+            .collect();
+        let recu = flux_par_le_proxy(&app, &cle, responses).await;
+        let brut = arguments_du_flux(&recu, |e| e["delta"].as_str());
+        let arguments: Value = serde_json::from_str(&brut)
+            .unwrap_or_else(|e| panic!("Responses, arguments illisibles ({e}) : {brut}"));
+        assert_eq!(arguments, attendu);
+    }
+
+    /// À l'aller, l'historique d'une conversation porte les arguments des
+    /// appels d'outil déjà faits : du JSON rangé dans une chaîne, où un saut
+    /// de ligne s'écrit `\n`. Masqué comme du texte, ce JSON cachait l'adresse
+    /// à moitié (`[ADDRESS_2]\n75011 Paris Cedex` partait chez le fournisseur)
+    /// et lui donnait un autre jeton que dans le message de l'utilisateur.
+    #[tokio::test]
+    async fn proxy_masque_les_arguments_d_un_appel_d_outil_valeur_par_valeur() {
+        // Écriture choisie exprès : ordre des clés et espaces doivent survivre.
+        let arguments = format!(
+            "{{ \"email\": \"marie@exemple.fr\",\n  \"adresse\": {}, \"carte\": 4111111111111111, \"name\": \"x\", \"n\": 3 }}",
+            json!(ADRESSE)
+        );
+        let vu = corps_relaye(
+            state(0),
+            "v1/chat/completions",
+            json!({"messages": [
+                {"role": "user", "content": format!("Livrer au {ADRESSE}, écrire à marie@exemple.fr")},
+                {"role": "assistant", "tool_calls": [{"id": "call_1", "type": "function", "function": {
+                    "name": "livrer",
+                    "arguments": arguments
+                }}]},
+                // Une liste indexée par adresse : la donnée est le nom du champ.
+                {"role": "tool", "tool_call_id": "call_1", "content": r#"{"marie@exemple.fr": "livrée"}"#}
+            ]}),
+        )
+        .await;
+        assert_eq!(
+            vu["messages"][1]["content"],
+            "Livrer au [ADDRESS_1], écrire à [EMAIL_1]"
+        );
+        assert_eq!(vu["messages"][3]["content"], r#"{"[EMAIL_1]": "livrée"}"#);
+        assert_eq!(
+            vu["messages"][2]["tool_calls"][0]["function"]["arguments"],
+            "{ \"email\": \"[EMAIL_1]\",\n  \"adresse\": \"[ADDRESS_1]\", \"carte\": \"[CARD_1]\", \"name\": \"x\", \"n\": 3 }"
+        );
+    }
+
     /// Les deux refus qui protègent la promesse : une cible non autorisée (le
     /// proxy n'est pas un relais ouvert) et un corps non inspectable (plutôt
     /// refuser que relayer en clair).

@@ -287,6 +287,8 @@ const EN_TETES_REPONSE_IGNORES: &[&str] = &[
 /// Garde-fous sur le corps : au-delà, on refuse plutôt que de masquer à moitié.
 const MAX_CHAINES: usize = 500;
 const MAX_PROFONDEUR: usize = 64;
+/// Du JSON dans du JSON dans du JSON : on ne descend pas plus bas.
+const MAX_IMBRICATION: usize = 3;
 /// Plafond de la réponse chargée en mémoire (hors flux SSE, lui jamais stocké).
 const MAX_REPONSE: usize = 32 * 1024 * 1024;
 
@@ -558,6 +560,202 @@ fn remplacer(valeur: &mut Value, chemin: &[Clef], nouvelle: String) {
     *courant = Value::String(nouvelle);
 }
 
+/// Ce texte est-il, en entier, un objet ou un tableau JSON ?
+fn est_un_document_json(texte: &str) -> bool {
+    let debut = texte.trim_start();
+    (debut.starts_with('{') || debut.starts_with('['))
+        && serde_json::from_str::<Value>(texte).is_ok_and(|v| v.is_object() || v.is_array())
+}
+
+/// Repère les chaînes littérales d'un texte JSON **valide** : leurs bornes,
+/// guillemets compris.
+///
+/// On travaille sur le texte, et non sur le document analysé, pour ne réécrire
+/// que les chaînes touchées : l'ordre des clés, les espaces et les nombres
+/// restent ceux de l'appelant.
+fn chaines_litterales(json: &str) -> Vec<(usize, usize)> {
+    let octets = json.as_bytes();
+    let mut litteraux = Vec::new();
+    let mut i = 0;
+    while i < octets.len() {
+        if octets[i] != b'"' {
+            i += 1;
+            continue;
+        }
+        let debut = i;
+        i += 1;
+        while i < octets.len() && octets[i] != b'"' {
+            // Un caractère échappé ne ferme pas la chaîne, même `\"`.
+            i += if octets[i] == b'\\' { 2 } else { 1 };
+        }
+        i = (i + 1).min(octets.len());
+        litteraux.push((debut, i));
+    }
+    litteraux
+}
+
+/// Masque ce qui sépare deux chaînes d'un texte JSON : ponctuation, `true`,
+/// `null`, et surtout les nombres. Un numéro de carte écrit sans guillemets
+/// est reconnu par les formats stricts ; son jeton prend alors la place du
+/// nombre **entre guillemets**, sans quoi `"carte": [CARD_1]` ne serait plus
+/// du JSON.
+async fn masquer_hors_chaines(st: &AppState, tenant: &str, texte: &str) -> Result<String, AppError> {
+    static NOMBRE: Lazy<regex::Regex> = Lazy::new(|| {
+        regex::Regex::new(r"-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?").expect("regex valide")
+    });
+    let mut rendu = String::with_capacity(texte.len());
+    let mut dernier = 0;
+    for nombre in NOMBRE.find_iter(texte) {
+        // Aucun format strict ne tient en moins de huit chiffres.
+        if nombre.as_str().len() < 8 {
+            continue;
+        }
+        let (masque, _) = st.vault.pseudonymize(tenant, nombre.as_str(), &[]).await?;
+        if masque != nombre.as_str() {
+            rendu.push_str(&texte[dernier..nombre.start()]);
+            rendu.push_str(&Value::String(masque).to_string());
+            dernier = nombre.end();
+        }
+    }
+    rendu.push_str(&texte[dernier..]);
+    Ok(rendu)
+}
+
+/// Masque un champ texte de la requête.
+///
+/// Quand ce champ est lui-même un document JSON — les arguments d'un appel
+/// d'outil dans l'historique, un résultat d'outil — chaque chaîne est décodée,
+/// masquée, puis réécrite. Les noms de champ aussi : une liste indexée par nom
+/// ou par adresse e-mail porte ses données personnelles là. Masqué d'un bloc,
+/// le texte JSON trompait les détecteurs : un saut de ligne y est écrit `\n`,
+/// un guillemet `\"`, et une adresse sur deux lignes n'était reconnue qu'à
+/// moitié.
+///
+/// Le détecteur de noms, lui, lit le document **une fois**, et tel qu'il est
+/// écrit, ses chaînes seulement décodées sur place. L'appeler pour chaque
+/// chaîne coûterait un aller-retour par champ ; lui donner les chaînes mises
+/// bout à bout lui retirait le contexte (mesuré le 22/12/2026 : `"ville":
+/// "Lyon"` et `"prenom": "Sophie"` n'étaient plus reconnus, deux noms voisins
+/// d'une liste étaient pris pour un seul). Ce qu'il trouve est ensuite cherché
+/// dans chaque chaîne, avec les formats stricts.
+fn masquer_champ<'a>(
+    st: &'a AppState,
+    tenant: &'a str,
+    texte: &'a str,
+    niveau: usize,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, AppError>> + Send + 'a>> {
+    Box::pin(async move {
+        if niveau >= MAX_IMBRICATION || !est_un_document_json(texte) {
+            return masquer_texte(st, tenant, texte).await;
+        }
+        let litteraux = chaines_litterales(texte);
+        if litteraux.len() > MAX_CHAINES {
+            return masquer_texte(st, tenant, texte).await;
+        }
+        // Même règle que pour le document principal : ni le vide ni une image
+        // encodée ne sont du texte.
+        let valeurs: Vec<Option<String>> = litteraux
+            .iter()
+            .map(|&(debut, fin)| serde_json::from_str::<String>(&texte[debut..fin]).ok())
+            .map(|v| v.filter(|v| !v.is_empty() && !v.starts_with("data:")))
+            .collect();
+        // Un document rangé dans une de ces chaînes aura son propre passage.
+        let imbrique =
+            |v: &str| niveau + 1 < MAX_IMBRICATION && est_un_document_json(v);
+        let mut lu = String::with_capacity(texte.len());
+        let mut dernier = 0;
+        for (&(debut, fin), valeur) in litteraux.iter().zip(&valeurs) {
+            lu.push_str(&texte[dernier..debut]);
+            dernier = fin;
+            match valeur {
+                Some(v) if !imbrique(v) => {
+                    lu.push('"');
+                    lu.push_str(v);
+                    lu.push('"');
+                }
+                _ => lu.push_str(&texte[debut..fin]),
+            }
+        }
+        lu.push_str(&texte[dernier..]);
+        let mut trouves: Vec<CustomTerm> = Vec::new();
+        ner::enrichir(&lu, &mut trouves).await;
+        // Un nom relevé à cheval sur deux chaînes n'existe dans aucune : on en
+        // garde les morceaux, de part et d'autre des guillemets, qui s'y
+        // trouvent.
+        let present = |cherche: &str| valeurs.iter().flatten().any(|v| v.contains(cherche));
+        let termes: Vec<CustomTerm> = trouves
+            .into_iter()
+            .flat_map(|terme| {
+                if present(&terme.value) {
+                    return vec![terme];
+                }
+                let ponctuation = |c: char| c.is_whitespace() || ",:{}[]".contains(c);
+                terme
+                    .value
+                    .split('"')
+                    .map(|morceau| morceau.trim_matches(ponctuation))
+                    .filter(|morceau| morceau.chars().count() > 1 && present(morceau))
+                    .map(|morceau| CustomTerm {
+                        typ: terme.typ.clone(),
+                        value: morceau.to_string(),
+                    })
+                    .collect()
+            })
+            .collect();
+
+        let mut rendu = String::with_capacity(texte.len());
+        let mut dernier = 0;
+        for ((debut, fin), valeur) in litteraux.into_iter().zip(valeurs) {
+            rendu.push_str(&masquer_hors_chaines(st, tenant, &texte[dernier..debut]).await?);
+            dernier = fin;
+            let ecrit = &texte[debut..fin];
+            let Some(valeur) = valeur else {
+                rendu.push_str(ecrit);
+                continue;
+            };
+            let masque = if imbrique(&valeur) {
+                masquer_champ(st, tenant, &valeur, niveau + 1).await?
+            } else {
+                st.vault.pseudonymize(tenant, &valeur, &termes).await?.0
+            };
+            if masque == valeur {
+                rendu.push_str(ecrit);
+            } else {
+                rendu.push_str(&Value::String(masque).to_string());
+            }
+        }
+        rendu.push_str(&masquer_hors_chaines(st, tenant, &texte[dernier..]).await?);
+        Ok(rendu)
+    })
+}
+
+/// Ce champ texte porte-t-il du JSON, ou un fragment de JSON ?
+///
+/// Les arguments d'un appel d'outil sont du JSON rangé dans une chaîne, que
+/// l'appelant relit avec une seconde analyse ; une réponse demandée en JSON
+/// aussi. Une valeur doit y être restituée échappée : écrite telle quelle, un
+/// guillemet y ferme la chaîne et un saut de ligne y est interdit.
+///
+/// Trois signes, du plus sûr au plus contextuel :
+/// - le texte entier s'analyse comme un objet ou un tableau JSON ;
+/// - le champ s'appelle `arguments` (OpenAI et les API compatibles) ou
+///   `partial_json` (Anthropic) : en flux, il n'en arrive que des fragments,
+///   qu'aucune analyse ne reconnaîtrait ;
+/// - le champ `delta` d'un événement `…_arguments.delta` (API Responses).
+fn porte_du_json(document: &Value, chemin: &[Clef], texte: &str) -> bool {
+    if est_un_document_json(texte) {
+        return true;
+    }
+    match chemin.last() {
+        Some(Clef::Nom(nom)) if nom == "arguments" || nom == "partial_json" => true,
+        Some(Clef::Nom(nom)) if nom == "delta" && chemin.len() == 1 => document
+            .get("type")
+            .and_then(Value::as_str)
+            .is_some_and(|t| t.ends_with("_arguments.delta")),
+        _ => false,
+    }
+}
+
 /// Masque un texte libre : détecteurs stricts (regex) + NER, puis jetonnage.
 async fn masquer_texte(st: &AppState, tenant: &str, texte: &str) -> Result<String, AppError> {
     let mut terms: Vec<CustomTerm> = Vec::new();
@@ -627,7 +825,7 @@ async fn masquer_corps(
     }
     let mut jetons = false;
     for (emplacement, texte) in chaines {
-        let masque = masquer_texte(st, tenant, &texte).await?;
+        let masque = masquer_champ(st, tenant, &texte, 0).await?;
         jetons = jetons || pseudonymize::contient_un_jeton(&masque);
         if masque != texte {
             remplacer(&mut document, &emplacement, masque);
@@ -676,7 +874,11 @@ async fn restituer_corps(
     let mut chaines = Vec::new();
     collecter(&document, Vec::new(), &mut chaines, 0);
     for (chemin, texte) in chaines {
-        let clair = st.vault.depseudonymize(tenant, &texte).await?;
+        let clair = if porte_du_json(&document, &chemin, &texte) {
+            st.vault.depseudonymize_json(tenant, &texte).await?
+        } else {
+            st.vault.depseudonymize(tenant, &texte).await?
+        };
         if clair != texte {
             remplacer(&mut document, &chemin, clair);
         }
@@ -879,6 +1081,15 @@ impl FluxSse {
         self.st.vault.depseudonymize(&self.tenant, texte).await
     }
 
+    /// Restitue le texte d'un champ : échappé si ce champ porte du JSON.
+    async fn clair_du_champ(&self, texte: &str, json: bool) -> Result<String, VaultError> {
+        if json {
+            self.st.vault.depseudonymize_json(&self.tenant, texte).await
+        } else {
+            self.clair(texte).await
+        }
+    }
+
     /// Décodage incrémental : un caractère accentué peut être coupé entre deux
     /// morceaux réseau.
     fn decoder(&mut self, morceau: &[u8]) -> String {
@@ -1039,7 +1250,10 @@ impl FluxSse {
             } else {
                 texte.len()
             };
-            let clair = self.clair(&texte[..coupe]).await?;
+            // Jugé sur le champ entier, début de jeton recollé compris : la
+            // partie restituée tout de suite n'en est qu'un préfixe.
+            let json = porte_du_json(&document, chemin, texte);
+            let clair = self.clair_du_champ(&texte[..coupe], json).await?;
             if coupe < texte.len() {
                 let intact = prolonge != Some(i) && clair == texte[..coupe];
                 retenue = Some((chemin.clone(), clair, texte[coupe..].to_string(), intact));
@@ -1523,6 +1737,43 @@ mod tests {
             valeurs,
             vec!["Contactez Marie à marie@exemple.fr", "Entendu."]
         );
+    }
+
+    /// Les bornes des chaînes d'un texte JSON, pièges compris : guillemet
+    /// échappé, barre oblique inverse en fin de chaîne, accents, chaîne vide.
+    #[test]
+    fn les_chaines_d_un_texte_json_sont_reperees_une_a_une() {
+        let json = r#"{ "a\"b" : "x\\", "é": ["ç\n", 12, ""], "d":true }"#;
+        assert!(est_un_document_json(json));
+        let relevees: Vec<&str> = chaines_litterales(json)
+            .iter()
+            .map(|&(debut, fin)| &json[debut..fin])
+            .collect();
+        assert_eq!(
+            relevees,
+            vec![r#""a\"b""#, r#""x\\""#, r#""é""#, r#""ç\n""#, r#""""#, r#""d""#]
+        );
+    }
+
+    /// Un texte ordinaire n'est pas pris pour du JSON parce qu'il commence par
+    /// un jeton ou une accolade ; un fragment d'arguments, lui, l'est toujours.
+    #[test]
+    fn le_json_range_dans_une_chaine_est_reconnu() {
+        let delta = serde_json::json!({"type": "response.function_call_arguments.delta", "delta": "x"});
+        let texte = serde_json::json!({"type": "response.output_text.delta", "delta": "x"});
+        let nom = |n: &str| vec![Clef::Nom(n.to_string())];
+        let doc = Value::Null;
+
+        assert!(porte_du_json(&doc, &nom("content"), r#"{"a": "[EMAIL_1]"}"#));
+        assert!(porte_du_json(&doc, &nom("content"), r#" ["[EMAIL_1]"] "#));
+        assert!(!porte_du_json(&doc, &nom("content"), "[EMAIL_1] vous écrira."));
+        assert!(!porte_du_json(&doc, &nom("content"), "{à compléter}"));
+        assert!(!porte_du_json(&doc, &nom("content"), "42"));
+
+        assert!(porte_du_json(&doc, &nom("arguments"), r#"": "[EMAIL"#));
+        assert!(porte_du_json(&doc, &nom("partial_json"), "_1]\"}"));
+        assert!(porte_du_json(&delta, &nom("delta"), "_1]\"}"));
+        assert!(!porte_du_json(&texte, &nom("delta"), "_1]\"}"));
     }
 
     #[test]
