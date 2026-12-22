@@ -25,7 +25,7 @@
 
 use crate::app::AppState;
 use crate::auth::Principal;
-use crate::error::AppError;
+use crate::error::{AppError, VaultError};
 use crate::ner;
 use crate::pseudonymize::{self, CustomTerm};
 use axum::body::{Body, Bytes};
@@ -686,12 +686,14 @@ async fn restituer_corps(
     Ok(Bytes::from(corps))
 }
 
-/// Longueur du préfixe que l'on peut livrer tout de suite, dans un flux.
+/// Longueur du préfixe d'un texte que l'on peut restituer tout de suite, dans
+/// un flux.
 ///
-/// Un jeton `[PERSON_1]` peut être coupé en deux par la découpe des morceaux
-/// réseau : livrer `…[PER` puis `SON_1]…` les rendrait tous les deux
-/// méconnaissables, et le lecteur verrait passer des jetons au lieu des vraies
-/// valeurs. On retient donc la fin dès qu'elle peut encore devenir un jeton.
+/// Un jeton `[PERSON_1]` arrive rarement d'un seul tenant : le fournisseur le
+/// répartit sur plusieurs deltas (`[PERSON` puis `_1]`). Restituer chaque
+/// moitié à part les laisserait toutes les deux méconnaissables, et le lecteur
+/// verrait passer des jetons au lieu des vraies valeurs. On retient donc la
+/// fin d'un texte dès qu'elle peut encore devenir un jeton.
 fn coupe_sur_jeton(texte: &str) -> usize {
     // Début possible d'un jeton, écriture approchante comprise (`[person_1]`,
     // `[PERSON 1]`) : des lettres, puis un séparateur, puis des chiffres.
@@ -706,6 +708,381 @@ fn coupe_sur_jeton(texte: &str) -> usize {
     }
 }
 
+/// Plafond d'une ligne de flux gardée en mémoire en attendant sa fin. Au-delà,
+/// la ligne est relayée au fil de l'eau sans lecture de son JSON : un flux qui
+/// n'envoie jamais de saut de ligne ne doit pas remplir la mémoire.
+pub(crate) const MAX_LIGNE_FLUX: usize = 8 * 1024 * 1024;
+
+/// Événements `data:` qu'un début de jeton laisse passer sans recevoir sa
+/// suite, avant d'être rendu tel quel. Il en tolère quelques-uns parce qu'un
+/// signal de vie (`ping`) ou le delta d'un autre choix peuvent s'intercaler
+/// entre deux deltas du même texte.
+const MAX_EVENEMENTS_SANS_SUITE: usize = 4;
+
+/// Sépare une ligne de sa fin de ligne, pour la rendre avec la même.
+fn sans_fin_de_ligne(ligne: &str) -> (&str, &str) {
+    for fin in ["\r\n", "\n"] {
+        if let Some(corps) = ligne.strip_suffix(fin) {
+            return (corps, fin);
+        }
+    }
+    (ligne, "")
+}
+
+/// Sépare le nom de champ `data:` (et l'espace qui le suit) de sa charge.
+fn champ_data(ligne: &str) -> Option<(&str, &str)> {
+    let reste = ligne.strip_prefix("data:")?;
+    let prefixe = "data:".len() + usize::from(reste.starts_with(' '));
+    Some(ligne.split_at(prefixe))
+}
+
+/// Écrit dans un champ `data:` un texte libre dont la restitution a pu amener
+/// des sauts de ligne.
+///
+/// Un saut de ligne brut terminerait l'événement au milieu de la valeur. SSE
+/// porte un texte de plusieurs lignes par autant de lignes `data:`, que le
+/// lecteur recolle avec un saut de ligne.
+fn donnees_en_lignes(prefixe: &str, clair: &str, fin: &str) -> String {
+    let entre_lignes = if fin.is_empty() { "\n" } else { fin };
+    let mut rendu = String::with_capacity(clair.len() + prefixe.len() + fin.len());
+    for (i, ligne) in clair.replace("\r\n", "\n").split(['\n', '\r']).enumerate() {
+        if i > 0 {
+            rendu.push_str(entre_lignes);
+        }
+        rendu.push_str(prefixe);
+        rendu.push_str(ligne);
+    }
+    rendu.push_str(fin);
+    rendu
+}
+
+/// Nomme le texte qu'un champ alimente delta après delta : son chemin dans
+/// l'événement, plus les repères (`type`, `index`, `…_index`) des objets
+/// traversés.
+///
+/// Le chemin seul ne suffit pas. Deux choix d'une même réponse s'écrivent tous
+/// les deux `choices[0].delta.content` et ne se distinguent que par `index` ;
+/// le delta d'un texte et son récapitulatif final ont parfois le même chemin
+/// et ne se distinguent que par `type`. Recoller la fin de l'un au début de
+/// l'autre déplacerait du texte d'une réponse à l'autre.
+fn voie(document: &Value, chemin: &[Clef]) -> String {
+    let mut voie = String::new();
+    let mut courant = Some(document);
+    for clef in chemin {
+        let Some(valeur) = courant else { break };
+        if let Value::Object(champs) = valeur {
+            for (nom, repere) in champs {
+                let nom = nom.to_ascii_lowercase();
+                let est_repere = nom == "type" || nom == "index" || nom.ends_with("_index");
+                if est_repere && (repere.is_string() || repere.is_number()) {
+                    voie.push_str(&format!("{{{nom}={repere}}}"));
+                }
+            }
+        }
+        courant = match clef {
+            Clef::Nom(nom) => {
+                voie.push_str(&format!("/{nom}"));
+                valeur.get(nom)
+            }
+            Clef::Index(i) => {
+                voie.push_str(&format!("/{i}"));
+                valeur.get(i)
+            }
+        };
+    }
+    voie
+}
+
+/// Événement de flux gardé le temps de savoir si la fin d'un de ses champs
+/// texte est le début d'un jeton.
+///
+/// On garde l'événement entier, et non la seule fin du texte, pour ne jamais
+/// avoir à fabriquer un événement : si la suite n'arrive pas, celui-ci repart
+/// avec son texte complet, et le flux est celui du fournisseur.
+struct Attente {
+    /// L'événement, ses autres champs texte déjà restitués.
+    document: Value,
+    /// La ligne telle que reçue, quand la restitution n'y a rien changé.
+    origine: Option<String>,
+    /// `data:` et la fin de ligne, tels que reçus.
+    prefixe: String,
+    fin: String,
+    /// Le champ dont la fin est retenue, et le texte qu'il alimente.
+    chemin: Vec<Clef>,
+    voie: String,
+    /// Ce champ, restitué, jusqu'au début de jeton.
+    debut: String,
+    /// Le début de jeton : `[PERSON`, `[PERSON_`…
+    queue: String,
+    /// Lignes arrivées depuis, déjà restituées, à rendre à sa suite.
+    suite: String,
+    /// Événements `data:` passés sans prolonger ce champ.
+    passes: usize,
+}
+
+impl Attente {
+    /// Rend l'événement et les lignes qui le suivent. `prolonge` : la suite
+    /// du jeton est arrivée, le début de jeton part donc avec elle dans
+    /// l'événement suivant ; sinon il reste ici, tel que reçu.
+    fn rendre(mut self, prolonge: bool) -> String {
+        let ligne = match (self.origine.take(), prolonge) {
+            (Some(origine), false) => origine,
+            _ => {
+                let texte = if prolonge {
+                    self.debut
+                } else {
+                    self.debut + &self.queue
+                };
+                remplacer(&mut self.document, &self.chemin, texte);
+                format!("{}{}{}", self.prefixe, self.document, self.fin)
+            }
+        };
+        ligne + &self.suite
+    }
+}
+
+/// Restitution d'un flux SSE, ligne par ligne.
+///
+/// Un flux de modèle est une suite de lignes `data: {…json…}`. Les valeurs
+/// sont restituées **dans les champs texte du JSON, puis l'événement est
+/// réencodé** : écrite telle quelle dans le texte du flux, une valeur portant
+/// un guillemet, une barre oblique inverse ou un saut de ligne (une adresse
+/// sur deux lignes) rendait la ligne illisible pour le client, et un saut de
+/// ligne coupait l'événement en deux.
+struct FluxSse {
+    st: AppState,
+    tenant: String,
+    /// Octets reçus ne formant pas encore un caractère UTF-8 complet.
+    octets: Vec<u8>,
+    /// Début d'une ligne dont la fin n'est pas encore arrivée. La découpe
+    /// réseau ne suit pas les lignes : un jeton coupé en deux par elle est
+    /// recollé ici, avant toute restitution.
+    ligne: String,
+    /// La ligne en cours a dépassé `MAX_LIGNE_FLUX`.
+    hors_gabarit: bool,
+    attente: Option<Attente>,
+}
+
+impl FluxSse {
+    fn new(st: AppState, tenant: String) -> Self {
+        Self {
+            st,
+            tenant,
+            octets: Vec::new(),
+            ligne: String::new(),
+            hors_gabarit: false,
+            attente: None,
+        }
+    }
+
+    async fn clair(&self, texte: &str) -> Result<String, VaultError> {
+        self.st.vault.depseudonymize(&self.tenant, texte).await
+    }
+
+    /// Décodage incrémental : un caractère accentué peut être coupé entre deux
+    /// morceaux réseau.
+    fn decoder(&mut self, morceau: &[u8]) -> String {
+        self.octets.extend_from_slice(morceau);
+        let mut texte = String::new();
+        loop {
+            let err = match std::str::from_utf8(&self.octets) {
+                Ok(s) => {
+                    texte.push_str(s);
+                    self.octets.clear();
+                    return texte;
+                }
+                Err(err) => err,
+            };
+            let valide = err.valid_up_to();
+            texte.push_str(&String::from_utf8_lossy(&self.octets[..valide]));
+            match err.error_len() {
+                // Octets réellement invalides : on les écarte pour ne pas
+                // bloquer le flux.
+                Some(invalides) => {
+                    texte.push(char::REPLACEMENT_CHARACTER);
+                    self.octets.drain(..valide + invalides);
+                }
+                // Caractère incomplet : sa fin est dans le morceau suivant.
+                None => {
+                    self.octets.drain(..valide);
+                    return texte;
+                }
+            }
+        }
+    }
+
+    /// Reçoit un morceau réseau, rend ce qui peut partir tout de suite.
+    async fn recevoir(&mut self, morceau: &[u8]) -> Result<String, VaultError> {
+        let texte = self.decoder(morceau);
+        let mut sortie = String::new();
+        let mut reste = texte.as_str();
+        while let Some(i) = reste.find('\n') {
+            self.ligne.push_str(&reste[..=i]);
+            reste = &reste[i + 1..];
+            let ligne = std::mem::take(&mut self.ligne);
+            if std::mem::take(&mut self.hors_gabarit) {
+                sortie.push_str(&self.clair(&ligne).await?);
+            } else {
+                sortie.push_str(&self.restituer_ligne(&ligne).await?);
+            }
+        }
+        self.ligne.push_str(reste);
+        if self.hors_gabarit || self.ligne.len() > MAX_LIGNE_FLUX {
+            if !self.hors_gabarit {
+                self.hors_gabarit = true;
+                // L'ordre du flux prime : ce qui attendait part d'abord.
+                if let Some(attente) = self.attente.take() {
+                    sortie.push_str(&attente.rendre(false));
+                }
+            }
+            let coupe = coupe_sur_jeton(&self.ligne);
+            let pret: String = self.ligne.drain(..coupe).collect();
+            sortie.push_str(&self.clair(&pret).await?);
+        }
+        Ok(sortie)
+    }
+
+    /// Fin du flux : plus rien ne viendra compléter ce qui est retenu.
+    async fn terminer(&mut self) -> Result<String, VaultError> {
+        let mut ligne = std::mem::take(&mut self.ligne);
+        if !self.octets.is_empty() {
+            ligne.push_str(&String::from_utf8_lossy(&self.octets));
+            self.octets.clear();
+        }
+        let mut sortie = String::new();
+        if !ligne.is_empty() {
+            sortie = if self.hors_gabarit {
+                self.clair(&ligne).await?
+            } else {
+                self.restituer_ligne(&ligne).await?
+            };
+        }
+        if let Some(attente) = self.attente.take() {
+            sortie.push_str(&attente.rendre(false));
+        }
+        Ok(sortie)
+    }
+
+    /// Restitue une ligne complète. Rend une chaîne vide quand la ligne doit
+    /// attendre derrière un événement retenu.
+    async fn restituer_ligne(&mut self, ligne: &str) -> Result<String, VaultError> {
+        let (corps, fin) = sans_fin_de_ligne(ligne);
+        let rendu = match champ_data(corps) {
+            Some((prefixe, charge)) => {
+                if let Ok(document) = serde_json::from_str::<Value>(charge) {
+                    return self.evenement(document, prefixe, corps, fin).await;
+                }
+                // Charge non JSON (`[DONE]`, texte libre) : restituée en texte.
+                let clair = self.clair(charge).await?;
+                if clair == charge {
+                    ligne.to_string()
+                } else {
+                    donnees_en_lignes(prefixe, &clair, fin)
+                }
+            }
+            // `event:`, `id:`, commentaire, ligne vide.
+            None => self.clair(ligne).await?,
+        };
+        Ok(match self.attente.as_mut() {
+            Some(attente) => {
+                attente.suite.push_str(&rendu);
+                String::new()
+            }
+            None => rendu,
+        })
+    }
+
+    /// Restitue un événement JSON dans ses champs texte, en recollant le jeton
+    /// qu'un fournisseur a réparti sur plusieurs deltas.
+    async fn evenement(
+        &mut self,
+        mut document: Value,
+        prefixe: &str,
+        corps: &str,
+        fin: &str,
+    ) -> Result<String, VaultError> {
+        let mut chaines = Vec::new();
+        collecter(&document, Vec::new(), &mut chaines, 0);
+        let mut sortie = String::new();
+
+        // Cet événement prolonge-t-il le texte dont la fin est retenue ?
+        let mut prolonge = None;
+        if let Some(mut attente) = self.attente.take() {
+            let suite = chaines
+                .iter()
+                .position(|(chemin, _)| voie(&document, chemin) == attente.voie);
+            match suite {
+                Some(i) => {
+                    chaines[i].1.insert_str(0, &attente.queue);
+                    prolonge = Some(i);
+                    sortie.push_str(&attente.rendre(true));
+                }
+                None => {
+                    attente.passes += 1;
+                    if attente.passes >= MAX_EVENEMENTS_SANS_SUITE {
+                        sortie.push_str(&attente.rendre(false));
+                    } else {
+                        self.attente = Some(attente);
+                    }
+                }
+            }
+        }
+
+        // Un seul événement est retenu à la fois : derrière lui, les autres
+        // sont restitués sans retenue.
+        let libre = self.attente.is_none();
+        let mut modifie = false;
+        let mut retenue = None;
+        for (i, (chemin, texte)) in chaines.iter().enumerate() {
+            let coupe = if libre && retenue.is_none() {
+                coupe_sur_jeton(texte)
+            } else {
+                texte.len()
+            };
+            let clair = self.clair(&texte[..coupe]).await?;
+            if coupe < texte.len() {
+                let intact = prolonge != Some(i) && clair == texte[..coupe];
+                retenue = Some((chemin.clone(), clair, texte[coupe..].to_string(), intact));
+            } else if prolonge == Some(i) || clair != *texte {
+                remplacer(&mut document, chemin, clair);
+                modifie = true;
+            }
+        }
+
+        match retenue {
+            Some((chemin, debut, queue, intact)) => {
+                let voie = voie(&document, &chemin);
+                self.attente = Some(Attente {
+                    document,
+                    origine: (intact && !modifie).then(|| format!("{corps}{fin}")),
+                    prefixe: prefixe.to_string(),
+                    fin: fin.to_string(),
+                    chemin,
+                    voie,
+                    debut,
+                    queue,
+                    suite: String::new(),
+                    passes: 0,
+                });
+            }
+            None => {
+                // Rien à restituer : la ligne repart telle que reçue, sans
+                // passer par un réencodage qui en changerait l'écriture.
+                let rendu = if modifie {
+                    format!("{prefixe}{document}{fin}")
+                } else {
+                    format!("{corps}{fin}")
+                };
+                match self.attente.as_mut() {
+                    Some(attente) => attente.suite.push_str(&rendu),
+                    None => sortie.push_str(&rendu),
+                }
+            }
+        }
+        Ok(sortie)
+    }
+}
+
 /// Relaie une réponse en flux (SSE) en restituant les valeurs au passage.
 fn flux_restitue(
     st: AppState,
@@ -714,89 +1091,38 @@ fn flux_restitue(
 ) -> impl futures_util::Stream<Item = Result<Bytes, std::io::Error>> {
     struct Etat {
         amont: std::pin::Pin<Box<dyn futures_util::Stream<Item = reqwest::Result<Bytes>> + Send>>,
-        /// Octets reçus ne formant pas encore un caractère UTF-8 complet.
-        octets: Vec<u8>,
-        /// Texte décodé pouvant encore faire partie d'un jeton coupé en deux.
-        retenu: String,
+        flux: FluxSse,
         termine: bool,
     }
     let etat = Etat {
         amont: Box::pin(amont.bytes_stream()),
-        octets: Vec::new(),
-        retenu: String::new(),
+        flux: FluxSse::new(st, tenant),
         termine: false,
     };
-    futures_util::stream::unfold(etat, move |mut e| {
-        let st = st.clone();
-        let tenant = tenant.clone();
-        async move {
-            loop {
-                if e.termine {
-                    return None;
+    futures_util::stream::unfold(etat, |mut e| async move {
+        while !e.termine {
+            let rendu = match e.amont.next().await {
+                Some(Ok(morceau)) => e.flux.recevoir(&morceau).await,
+                Some(Err(err)) => {
+                    e.termine = true;
+                    return Some((Err(std::io::Error::other(err.to_string())), e));
                 }
-                match e.amont.next().await {
-                    Some(Ok(morceau)) => {
-                        e.octets.extend_from_slice(&morceau);
-                        // Décodage incrémental : un caractère accentué peut être
-                        // coupé entre deux morceaux réseau.
-                        match std::str::from_utf8(&e.octets) {
-                            Ok(s) => {
-                                e.retenu.push_str(s);
-                                e.octets.clear();
-                            }
-                            Err(err) => {
-                                let valide = err.valid_up_to();
-                                if let Ok(s) = std::str::from_utf8(&e.octets[..valide]) {
-                                    e.retenu.push_str(s);
-                                }
-                                if err.error_len().is_some() {
-                                    // Octets réellement invalides : on les écarte
-                                    // pour ne pas bloquer le flux.
-                                    e.retenu.push(char::REPLACEMENT_CHARACTER);
-                                    e.octets.drain(..valide + 1);
-                                } else {
-                                    e.octets.drain(..valide);
-                                }
-                            }
-                        }
-                        let coupe = coupe_sur_jeton(&e.retenu);
-                        if coupe == 0 {
-                            continue; // tout est retenu : on attend la suite
-                        }
-                        let pret: String = e.retenu.drain(..coupe).collect();
-                        match st.vault.depseudonymize(&tenant, &pret).await {
-                            Ok(clair) => return Some((Ok(Bytes::from(clair)), e)),
-                            Err(err) => {
-                                e.termine = true;
-                                return Some((Err(std::io::Error::other(err.to_string())), e));
-                            }
-                        }
-                    }
-                    Some(Err(err)) => {
-                        e.termine = true;
-                        return Some((Err(std::io::Error::other(err.to_string())), e));
-                    }
-                    None => {
-                        e.termine = true;
-                        // Fin du flux : plus rien ne viendra compléter la retenue.
-                        if e.retenu.is_empty() && e.octets.is_empty() {
-                            return None;
-                        }
-                        let mut reste = std::mem::take(&mut e.retenu);
-                        if !e.octets.is_empty() {
-                            reste.push_str(&String::from_utf8_lossy(&e.octets));
-                            e.octets.clear();
-                        }
-                        let clair = st
-                            .vault
-                            .depseudonymize(&tenant, &reste)
-                            .await
-                            .unwrap_or(reste);
-                        return Some((Ok(Bytes::from(clair)), e));
-                    }
+                None => {
+                    e.termine = true;
+                    e.flux.terminer().await
+                }
+            };
+            match rendu {
+                // Tout est retenu : on attend la suite.
+                Ok(texte) if texte.is_empty() => continue,
+                Ok(texte) => return Some((Ok(Bytes::from(texte)), e)),
+                Err(err) => {
+                    e.termine = true;
+                    return Some((Err(std::io::Error::other(err.to_string())), e));
                 }
             }
         }
+        None
     })
 }
 
@@ -1227,6 +1553,80 @@ mod tests {
         assert_eq!(coupe_sur_jeton("voir [1"), 7);
         let long = format!("x [{}", "A".repeat(40));
         assert_eq!(coupe_sur_jeton(&long), long.len());
+    }
+
+    #[test]
+    fn une_ligne_de_flux_se_decoupe_sans_rien_perdre() {
+        assert_eq!(sans_fin_de_ligne("data: x\r\n"), ("data: x", "\r\n"));
+        assert_eq!(sans_fin_de_ligne("data: x\n"), ("data: x", "\n"));
+        assert_eq!(sans_fin_de_ligne("data: x"), ("data: x", ""));
+        // L'espace après « data: » est facultatif, et rendu tel que reçu.
+        assert_eq!(champ_data("data: {}"), Some(("data: ", "{}")));
+        assert_eq!(champ_data("data:{}"), Some(("data:", "{}")));
+        assert_eq!(champ_data("data:  x"), Some(("data: ", " x")));
+        assert_eq!(champ_data("event: data: x"), None);
+        assert_eq!(champ_data(": commentaire"), None);
+        assert_eq!(champ_data(""), None);
+    }
+
+    #[test]
+    fn un_texte_libre_sur_plusieurs_lignes_reste_dans_son_evenement() {
+        assert_eq!(donnees_en_lignes("data: ", "a\nb", "\n"), "data: a\ndata: b\n");
+        assert_eq!(
+            donnees_en_lignes("data:", "a\r\nb\rc", "\r\n"),
+            "data:a\r\ndata:b\r\ndata:c\r\n"
+        );
+        // Dernière ligne d'un flux, sans fin de ligne : il en faut une entre les deux.
+        assert_eq!(donnees_en_lignes("data: ", "a\nb", ""), "data: a\ndata: b");
+    }
+
+    /// Le début de jeton d'un texte ne se recolle qu'à la suite du même texte.
+    #[test]
+    fn la_voie_distingue_les_textes_d_un_meme_chemin() {
+        let chemin_openai = vec![
+            Clef::Nom("choices".into()),
+            Clef::Index(0),
+            Clef::Nom("delta".into()),
+            Clef::Nom("content".into()),
+        ];
+        let choix = |index: u64, contenu: &str| {
+            serde_json::json!({"id": "chatcmpl-1", "choices": [{"index": index, "delta": {"content": contenu}}]})
+        };
+        // Même choix, deltas différents : même voie.
+        assert_eq!(
+            voie(&choix(0, "[PERSON"), &chemin_openai),
+            voie(&choix(0, "_1]"), &chemin_openai)
+        );
+        // Autre choix, même chemin : autre voie.
+        assert_ne!(
+            voie(&choix(0, "a"), &chemin_openai),
+            voie(&choix(1, "a"), &chemin_openai)
+        );
+
+        // Anthropic : l'indice du bloc et les types sont à la racine et dans `delta`.
+        let chemin_anthropic = vec![Clef::Nom("delta".into()), Clef::Nom("text".into())];
+        let bloc = |index: u64, sorte: &str| {
+            serde_json::json!({"type": "content_block_delta", "index": index,
+                               "delta": {"type": sorte, "text": "a"}})
+        };
+        assert_eq!(
+            voie(&bloc(0, "text_delta"), &chemin_anthropic),
+            voie(&bloc(0, "text_delta"), &chemin_anthropic)
+        );
+        assert_ne!(
+            voie(&bloc(0, "text_delta"), &chemin_anthropic),
+            voie(&bloc(1, "text_delta"), &chemin_anthropic)
+        );
+        assert_ne!(
+            voie(&bloc(0, "text_delta"), &chemin_anthropic),
+            voie(&bloc(0, "autre_delta"), &chemin_anthropic)
+        );
+
+        // Un delta et son récapitulatif : même chemin, `type` et `output_index` différents.
+        let chemin = vec![Clef::Nom("text".into())];
+        let sortie = |sorte: &str, n: u64| serde_json::json!({"type": sorte, "output_index": n, "text": "a"});
+        assert_ne!(voie(&sortie("delta", 0), &chemin), voie(&sortie("done", 0), &chemin));
+        assert_ne!(voie(&sortie("done", 0), &chemin), voie(&sortie("done", 1), &chemin));
     }
 
     #[test]

@@ -206,8 +206,11 @@ Ce qu'il faut savoir avant de s'en servir :
   `systemInstruction` pour Gemini, `instructions` pour l'API Responses). Une
   requête sans jeton, ou qui n'est pas une conversation (embeddings), part
   inchangée. `PROXY_TOKEN_HINT=false` éteint cet ajout.
-- **Réponses en flux (SSE)** : prises en charge. Un jeton coupé en deux par la
-  découpe réseau est recollé avant restitution.
+- **Réponses en flux (SSE)** : prises en charge. Chaque ligne `data:` est lue
+  comme du JSON et les valeurs sont restituées dans ses champs texte, puis
+  réencodées : une valeur portant un guillemet ou un saut de ligne laisse
+  l'événement lisible. Un jeton que le fournisseur répartit sur plusieurs
+  événements (`[PERSON` puis `_1]`) est recollé avant restitution.
 - **Cibles joignables** : liste fermée (`PROXY_ALLOWED_HOSTS`), par défaut les
   API publiques de modèles et la boucle locale. Les adresses internes restent
   refusées même en mode `*` — sans quoi la passerelle servirait de relais vers
