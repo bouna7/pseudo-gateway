@@ -77,10 +77,16 @@ jobs:
   # machines macOS de GitHub sont les plus rares. Le 17/12/2026, les deux tâches
   # macOS de la 0.5.12 ont attendu 15 minutes puis été annulées (« not acquired
   # by Runner ») ; comme l'image Docker attendait tous les binaires, elle n'a
-  # pas été publiée non plus. La machine Apple Silicon compile aussi la cible
-  # Intel : une seule machine à obtenir au lieu de deux.
+  # pas été publiée non plus. Une seule machine compile les deux cibles : une
+  # seule à obtenir au lieu de deux.
+  #
+  # Machine Intel, et non `macos-latest` (Apple Silicon) : le 22/12/2026, la plupart
+  # des tâches demandées à `macos-latest` ont été abandonnées faute de
+  # machine, GitHub annonçant une capacité réduite pour les seules machines
+  # arm64. `macos-26-intel` puise dans un autre parc et compile aussi la cible
+  # ARM64.
   binaries-macos:
-    runs-on: macos-latest
+    runs-on: macos-26-intel
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
