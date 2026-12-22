@@ -219,6 +219,10 @@ Ce qu'il faut savoir avant de s'en servir :
   `partial_json`, `…_arguments.delta`) ; une réponse JSON diffusée par
   fragments dans le texte de la réponse y est restituée comme du texte.
   Au-delà de 500 chaînes, un document imbriqué est masqué d'un bloc.
+  Un document rangé dans un autre (du JSON en argument d'un outil) est suivi
+  jusqu'à trois niveaux, sauf en flux, où seul le premier est restitué
+  échappé. Un nombre masqué, tel un numéro de carte écrit sans guillemets,
+  revient entre guillemets.
 - **Cibles joignables** : liste fermée (`PROXY_ALLOWED_HOSTS`), par défaut les
   API publiques de modèles et la boucle locale. Les adresses internes restent
   refusées même en mode `*` — sans quoi la passerelle servirait de relais vers

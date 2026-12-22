@@ -1309,6 +1309,39 @@ mod tests {
         );
     }
 
+    /// Un outil qui reçoit lui-même du JSON en argument : du JSON dans une
+    /// chaîne, dans du JSON, dans une chaîne. Le masquage y descend ; la
+    /// restitution doit en revenir, chaque niveau relu par sa propre analyse.
+    #[tokio::test]
+    async fn proxy_restitue_un_json_range_dans_les_arguments_d_un_outil() {
+        let app = app(state(0));
+        let cle = compte(&app).await;
+        valeurs_delicates(&app, &cle).await;
+
+        let charge = r#"{"societe": "[ORG_1]", "adresse": "[ADDRESS_1]"}"#;
+        let arguments = json!({"charge": charge, "source": "crm"}).to_string();
+        let recu = reponse_par_le_proxy(
+            &app,
+            &cle,
+            json!({"choices": [{"message": {"role": "assistant", "tool_calls": [{
+                "id": "call_1",
+                "type": "function",
+                "function": {"name": "importer", "arguments": arguments}
+            }]}}]}),
+        )
+        .await;
+        let brut = recu["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"]
+            .as_str()
+            .unwrap();
+        let arguments: Value = serde_json::from_str(brut)
+            .unwrap_or_else(|e| panic!("arguments illisibles ({e}) : {brut}"));
+        assert_eq!(arguments["source"], "crm");
+        let charge = arguments["charge"].as_str().unwrap();
+        let charge: Value = serde_json::from_str(charge)
+            .unwrap_or_else(|e| panic!("charge illisible ({e}) : {charge}"));
+        assert_eq!(charge, json!({"societe": SOCIETE, "adresse": ADRESSE}));
+    }
+
     /// Même chose pour une réponse demandée en JSON (`response_format`) : le
     /// texte de la réponse est un document que l'appelant va analyser.
     #[tokio::test]

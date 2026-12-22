@@ -729,6 +729,56 @@ fn masquer_champ<'a>(
     })
 }
 
+/// Restitue un champ texte de la réponse.
+///
+/// Trois cas, selon ce que le champ porte :
+/// - **un document JSON entier** : chaque chaîne est décodée, restituée, puis
+///   réécrite — et si elle porte elle-même un document, on y descend. C'est
+///   le pendant de [`masquer_champ`] : ce que l'aller a masqué au fond d'un
+///   JSON rangé dans un JSON doit en revenir lisible à chaque niveau ;
+/// - **un fragment de JSON** (`fragment`), qu'aucune analyse ne sait lire :
+///   la valeur y est écrite échappée, une fois ;
+/// - **du texte** : la valeur telle qu'elle est.
+fn restituer_champ<'a>(
+    st: &'a AppState,
+    tenant: &'a str,
+    texte: &'a str,
+    fragment: bool,
+    niveau: usize,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, VaultError>> + Send + 'a>> {
+    Box::pin(async move {
+        if !est_un_document_json(texte) {
+            return if fragment {
+                st.vault.depseudonymize_json(tenant, texte).await
+            } else {
+                st.vault.depseudonymize(tenant, texte).await
+            };
+        }
+        if niveau >= MAX_IMBRICATION {
+            return st.vault.depseudonymize_json(tenant, texte).await;
+        }
+        let mut rendu = String::with_capacity(texte.len());
+        let mut dernier = 0;
+        for (debut, fin) in chaines_litterales(texte) {
+            rendu.push_str(&texte[dernier..debut]);
+            dernier = fin;
+            let ecrit = &texte[debut..fin];
+            let Ok(valeur) = serde_json::from_str::<String>(ecrit) else {
+                rendu.push_str(ecrit);
+                continue;
+            };
+            let clair = restituer_champ(st, tenant, &valeur, false, niveau + 1).await?;
+            if clair == valeur {
+                rendu.push_str(ecrit);
+            } else {
+                rendu.push_str(&Value::String(clair).to_string());
+            }
+        }
+        rendu.push_str(&texte[dernier..]);
+        Ok(rendu)
+    })
+}
+
 /// Ce champ texte porte-t-il du JSON, ou un fragment de JSON ?
 ///
 /// Les arguments d'un appel d'outil sont du JSON rangé dans une chaîne, que
@@ -874,11 +924,8 @@ async fn restituer_corps(
     let mut chaines = Vec::new();
     collecter(&document, Vec::new(), &mut chaines, 0);
     for (chemin, texte) in chaines {
-        let clair = if porte_du_json(&document, &chemin, &texte) {
-            st.vault.depseudonymize_json(tenant, &texte).await?
-        } else {
-            st.vault.depseudonymize(tenant, &texte).await?
-        };
+        let fragment = porte_du_json(&document, &chemin, &texte);
+        let clair = restituer_champ(st, tenant, &texte, fragment, 0).await?;
         if clair != texte {
             remplacer(&mut document, &chemin, clair);
         }
@@ -1081,13 +1128,10 @@ impl FluxSse {
         self.st.vault.depseudonymize(&self.tenant, texte).await
     }
 
-    /// Restitue le texte d'un champ : échappé si ce champ porte du JSON.
-    async fn clair_du_champ(&self, texte: &str, json: bool) -> Result<String, VaultError> {
-        if json {
-            self.st.vault.depseudonymize_json(&self.tenant, texte).await
-        } else {
-            self.clair(texte).await
-        }
+    /// Restitue le texte d'un champ. `fragment` : ce champ porte du JSON, dont
+    /// `texte` peut n'être qu'un morceau.
+    async fn clair_du_champ(&self, texte: &str, fragment: bool) -> Result<String, VaultError> {
+        restituer_champ(&self.st, &self.tenant, texte, fragment, 0).await
     }
 
     /// Décodage incrémental : un caractère accentué peut être coupé entre deux
