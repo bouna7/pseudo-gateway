@@ -1277,6 +1277,24 @@ mod tests {
         assert!(corps["message"].as_str().unwrap().contains("X-Api-Key"));
     }
 
+    /// Sans cible, le proxy explique la forme attendue. La liste qu'il affiche
+    /// doit être celle qui s'applique : en production, c'est là que l'exploitant
+    /// vérifie que `PROXY_ALLOWED_HOSTS` a bien retiré la boucle locale. Elle
+    /// rendait la liste par défaut quelle que soit la configuration.
+    #[tokio::test]
+    async fn proxy_sans_cible_affiche_la_liste_configuree() {
+        let app = app(state(0));
+        let requete = Request::builder()
+            .uri("/proxy")
+            .body(Body::empty())
+            .unwrap();
+        let r = app.clone().oneshot(requete).await.unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        let corps: Value =
+            serde_json::from_slice(&to_bytes(r.into_body(), usize::MAX).await.unwrap()).unwrap();
+        assert_eq!(corps["hotes_autorises"], json!(["127.0.0.1"]));
+    }
+
     #[tokio::test]
     async fn parcours_complet_compte_public() {
         std::env::set_var("PRESIDIO_URL", "http://127.0.0.1:1"); // NER indisponible → regex

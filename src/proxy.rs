@@ -1252,7 +1252,12 @@ pub async fn relayer(
 
 /// Explique la marche à suivre sur `/proxy` sans cible : sinon un appel mal
 /// formé tombe sur « endpoint inconnu », qui ne dit pas quoi corriger.
-pub async fn mode_emploi() -> (StatusCode, axum::Json<serde_json::Value>) {
+pub async fn mode_emploi(
+    State(st): State<AppState>,
+) -> (StatusCode, axum::Json<serde_json::Value>) {
+    // La liste en vigueur, pas celle par défaut : c'est ici que l'exploitant
+    // vérifie ce que `PROXY_ALLOWED_HOSTS` laisse réellement joindre.
+    let hotes: &[String] = st.proxy_hosts.as_deref().map_or(&[], |h| h.as_slice());
     (
         StatusCode::BAD_REQUEST,
         axum::Json(serde_json::json!({
@@ -1266,7 +1271,7 @@ pub async fn mode_emploi() -> (StatusCode, axum::Json<serde_json::Value>) {
                     "X-Tenant-Id": "optionnel : cloisonne les jetons par dossier"
                 }
             },
-            "hotes_autorises": HOTES_PAR_DEFAUT,
+            "hotes_autorises": hotes,
         })),
     )
 }
