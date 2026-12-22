@@ -19,7 +19,7 @@ use crate::keys::Keyring;
 use crate::store::VaultStore;
 use once_cell::sync::Lazy;
 use regex::Regex;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// Terme nommé fourni par l'appelant (nom de personne, organisation, etc.)
@@ -208,8 +208,87 @@ pub fn plages_strictes(text: &str) -> Vec<(usize, usize)> {
 /// Le nom d'un jeton, sans crochets, et rien d'autre.
 static NOM_DE_JETON: Lazy<Regex> = Lazy::new(|| Regex::new(r"^[A-Z]+_\d+$").unwrap());
 
-/// Reconnaît un jeton `[TYPE_N]` lors du dé-jetonnage.
+/// Reconnaît un jeton écrit exactement, `[TYPE_N]`.
 static TOKEN_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"\[([A-Z]+_\d+)\]").unwrap());
+
+/// Tout ce qui, dans une réponse, peut être un jeton recopié de travers.
+///
+/// Un modèle ne rend pas toujours `[PERSON_1]` tel qu'il l'a reçu. Mesuré le
+/// 22/12/2026 : sur six écritures approchantes, une seule était restituée
+/// (`**[PERSON_1]**`), et les cinq autres traversaient la restitution sans
+/// même figurer dans `unresolved`.
+///
+/// Deux familles, que la restitution traite différemment :
+///
+/// 1. **Les deux crochets sont là.** La casse, le séparateur et les
+///    échappements Markdown peuvent varier : `[person_1]`, `[PERSON 1]`,
+///    `\[PERSON\_1\]`. Les crochets délimitent la mention sans ambiguïté, et
+///    chacune de ces écritures ne désigne qu'un nom de jeton possible.
+/// 2. **Un crochet manque, ou les deux** : `PERSON_1`, `[PERSON_1`. Seule
+///    l'écriture exacte du nom est alors relevée, et elle n'est jamais
+///    restituée — voir [`Vault::depseudonymize_detaille`].
+static MENTION_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(concat!(
+        r"\\?\[([A-Za-z]+)(?:\\?_|[ \u{a0}\u{202f}])(\d+)\\?\]",
+        r"|(?:\\?\[)?\b([A-Z]+)\\?_(\d+)\b",
+    ))
+    .unwrap()
+});
+
+/// Au-delà, une écriture approchante n'est plus lue comme un jeton : aucun
+/// numéro attribué n'a autant de chiffres.
+const NUMERO_MAX: usize = 10;
+
+/// Un jeton est-il écrit, exactement, dans ce texte ?
+pub fn contient_un_jeton(text: &str) -> bool {
+    TOKEN_RE.is_match(text)
+}
+
+/// Début du code postal français qui précède, sur la même ligne, la position
+/// `fin` — ou `None` si ce qui précède n'en est pas un.
+///
+/// Cinq chiffres, une ou deux espaces, et rien de collé devant : ni lettre ni
+/// chiffre, ni la virgule ou le point d'un nombre décimal.
+fn code_postal_avant(text: &str, fin: usize) -> Option<usize> {
+    let avant = &text[..fin];
+    let sans_blanc = avant.trim_end_matches([' ', '\t', '\u{a0}', '\u{202f}']);
+    let blancs = avant[sans_blanc.len()..].chars().count();
+    if blancs == 0 || blancs > 2 || sans_blanc.len() < 5 {
+        return None;
+    }
+    let debut = sans_blanc.len() - 5;
+    if !sans_blanc.is_char_boundary(debut) {
+        return None;
+    }
+    let code = &sans_blanc[debut..];
+    // « 00 » n'ouvre aucun code postal.
+    if !code.bytes().all(|b| b.is_ascii_digit()) || code.starts_with("00") {
+        return None;
+    }
+    let mut devant = sans_blanc[..debut].chars().rev();
+    match (devant.next(), devant.next()) {
+        (Some(c), _) if c.is_alphanumeric() => None,
+        (Some('.' | ','), Some(c)) if c.is_ascii_digit() => None,
+        _ => Some(debut),
+    }
+}
+
+/// Rattache à un lieu le code postal qui le précède.
+///
+/// Le NER étiquette la commune et laisse le code postal devant elle : « 69003
+/// [LOC_3] ». Le module d'adresses ne le rattrape que derrière un numéro de
+/// voie, et refuse à raison de masquer tout nombre de cinq chiffres suivi d'un
+/// mot capitalisé (« 35000 Euros »). Ici, le mot qui suit **est** un lieu
+/// détecté : le nombre devant lui est son code postal. Mesuré le 22/12/2026
+/// sur « rue des Lilas, 69003 Lyon » et « Le siège est à 69003 Lyon ».
+fn rattacher_codes_postaux(text: &str, hits: &mut [Hit]) {
+    for h in hits.iter_mut().filter(|h| h.typ == "LOC") {
+        if let Some(debut) = code_postal_avant(text, h.start) {
+            h.start = debut;
+            h.value = text[h.start..h.end].to_string();
+        }
+    }
+}
 
 /// Plages d'octets occupées par des jetons `[TYPE_N]` déjà présents.
 ///
@@ -282,7 +361,8 @@ pub struct Restitution {
     pub resolus: usize,
     /// Jetons laissés tels quels, sans doublon et sans crochets. Causes
     /// possibles : mauvais espace de jetons, jeton inventé par le modèle,
-    /// valeur chiffrée sous une clé maîtresse antérieure.
+    /// valeur chiffrée sous une clé maîtresse antérieure, ou jeton recopié
+    /// sans ses crochets (`PERSON_1`, `[PERSON_1`), jamais restitué.
     pub non_resolus: Vec<String>,
 }
 
@@ -680,6 +760,10 @@ impl Vault {
         //    la résolution des chevauchements : un jeton n'est pas une donnée.
         hits.retain(|h| !protegees.iter().any(|(s, e)| h.start < *e && *s < h.end));
 
+        // 1 ter bis) Le code postal qui précède un lieu lui est rattaché : il
+        //    restait en clair devant la commune.
+        rattacher_codes_postaux(text, &mut hits);
+
         // 1 quater) Une adresse ABSORBE les lieux qui la chevauchent au lieu de
         //    les supplanter. Sans cela, un NER qui étiquette « rue des Lilas a
         //    Lyon » d'un seul tenant verrait son étiquette écartée par l'adresse
@@ -742,8 +826,37 @@ impl Vault {
         Ok(self.depseudonymize_detaille(tenant, text).await?.texte)
     }
 
+    /// Valeur réelle d'un jeton de cet espace, ou `None` s'il n'existe pas ou
+    /// ne se déchiffre plus.
+    async fn valeur(&self, tenant: &str, token: &str) -> Result<Option<String>, VaultError> {
+        Ok(self
+            .store
+            .blob_for_token(tenant, token)
+            .await?
+            .and_then(|blob| self.keyring.decrypt(&blob, tenant, token)))
+    }
+
     /// Comme [`Vault::depseudonymize`], en rapportant ce qui n'a pas pu être
     /// restitué. À préférer partout où un humain lira le résultat.
+    ///
+    /// # Jetons recopiés de travers
+    ///
+    /// Trois règles, dans cet ordre (voir [`MENTION_RE`]) :
+    ///
+    /// - **Rien n'est restitué au hasard.** Une écriture n'est remplacée que si
+    ///   elle désigne un seul nom de jeton, et que ce jeton existe dans cet
+    ///   espace et s'y déchiffre.
+    /// - **Les deux crochets présents** (`[person_1]`, `[PERSON 1]`,
+    ///   `\[PERSON\_1\]`) : restituée, échappements compris.
+    /// - **Un crochet manquant** (`PERSON_1`, `[PERSON_1`) : jamais restituée.
+    ///   Sans ses crochets, `EMAIL_1` est aussi un nom de colonne et `UTF_8`
+    ///   un encodage ; et un `[PERSON_1` en fin de réponse tronquée peut être
+    ///   le début de `[PERSON_12]`, donc quelqu'un d'autre.
+    ///
+    /// Ce qui n'est pas restitué figure dans `non_resolus`. Pour une écriture
+    /// approchante, à une condition : que son type soit un type de cet espace.
+    /// Sans elle, chaque « [Source 1] » d'une réponse sourcée serait signalé
+    /// comme un jeton perdu.
     pub async fn depseudonymize_detaille(
         &self,
         tenant: &str,
@@ -753,32 +866,63 @@ impl Vault {
         let mut resolus = 0usize;
         let mut non_resolus: Vec<String> = Vec::new();
         let mut vus = HashSet::new();
+        // Une lecture du coffre par jeton et par type, quel que soit le nombre
+        // de mentions dans le texte.
+        let mut valeurs: HashMap<String, Option<String>> = HashMap::new();
+        let mut types: HashMap<String, bool> = HashMap::new();
         let mut last = 0usize;
-        for caps in TOKEN_RE.captures_iter(text) {
+        for caps in MENTION_RE.captures_iter(text) {
             // Le groupe 0 (match complet) existe toujours pour une capture.
-            let whole = match caps.get(0) {
-                Some(m) => m,
-                None => continue,
+            let Some(whole) = caps.get(0) else { continue };
+            let (typ, numero, deux_crochets) =
+                match (caps.get(1), caps.get(2), caps.get(3), caps.get(4)) {
+                    (Some(t), Some(n), _, _) => (t.as_str(), n.as_str(), true),
+                    (_, _, Some(t), Some(n)) => (t.as_str(), n.as_str(), false),
+                    _ => continue,
+                };
+            let token = format!("{}_{numero}", typ.to_ascii_uppercase());
+            let exact = deux_crochets
+                && whole.as_str().len() == token.len() + 2
+                && whole.as_str()[1..].starts_with(token.as_str());
+            if !exact && (typ.len() > normalize::TYPE_MAX || numero.len() > NUMERO_MAX) {
+                continue;
+            }
+
+            let valeur = if !deux_crochets {
+                None
+            } else if let Some(connue) = valeurs.get(&token) {
+                connue.clone()
+            } else {
+                let lue = self.valeur(tenant, &token).await?;
+                valeurs.insert(token.clone(), lue.clone());
+                lue
             };
-            let token = caps.get(1).map(|g| g.as_str()).unwrap_or("");
-            result.push_str(&text[last..whole.start()]);
-            let mut restitue = false;
-            match self.store.blob_for_token(tenant, token).await? {
-                Some(blob) => match self.keyring.decrypt(&blob, tenant, token) {
-                    Some(value) => {
-                        result.push_str(&value);
-                        restitue = true;
-                    }
-                    None => result.push_str(whole.as_str()),
-                },
-                None => result.push_str(whole.as_str()),
-            }
-            if restitue {
+            if let Some(valeur) = valeur {
+                result.push_str(&text[last..whole.start()]);
+                result.push_str(&valeur);
+                last = whole.end();
                 resolus += 1;
-            } else if vus.insert(token.to_string()) {
-                non_resolus.push(token.to_string());
+                continue;
             }
-            last = whole.end();
+
+            // Laissée telle quelle dans le texte. Reste à dire si c'est un
+            // jeton perdu ou une suite de caractères qui n'en a que la forme.
+            let signalee = if exact {
+                true
+            } else {
+                let typ = typ.to_ascii_uppercase();
+                match types.get(&typ) {
+                    Some(connu) => *connu,
+                    None => {
+                        let connu = self.store.type_connu(tenant, &typ).await?;
+                        types.insert(typ, connu);
+                        connu
+                    }
+                }
+            };
+            if signalee && vus.insert(token.clone()) {
+                non_resolus.push(token);
+            }
         }
         result.push_str(&text[last..]);
         Ok(Restitution {
@@ -1742,5 +1886,135 @@ mod tests {
             r.non_resolus.is_empty(),
             "rien ne signale l'erreur : le jeton a bien été résolu"
         );
+    }
+
+    /// Les six écritures relevées le 22/12/2026. Avant, seule la dernière
+    /// était restituée, et aucune des autres ne figurait dans `non_resolus`.
+    #[tokio::test]
+    async fn un_jeton_recopie_de_travers_est_restitue_ou_signale() {
+        let v = vault();
+        let terme = [CustomTerm { typ: "PERSON".into(), value: "Camille Roussel".into() }];
+        let (masque, _) = v.pseudonymize("t1", "Camille Roussel", &terme).await.unwrap();
+        assert_eq!(masque, "[PERSON_1]");
+
+        // Les deux crochets sont là : restitué, quelle que soit l'écriture.
+        for (ecrit, attendu) in [
+            ("[PERSON_1]", "Camille Roussel"),
+            ("[person_1]", "Camille Roussel"),
+            ("[Person_1]", "Camille Roussel"),
+            ("[PERSON 1]", "Camille Roussel"),
+            ("[PERSON\u{a0}1]", "Camille Roussel"),
+            (r"\[PERSON\_1\]", "Camille Roussel"),
+            (r"\[person\_1\]", "Camille Roussel"),
+            ("**[PERSON_1]**", "**Camille Roussel**"),
+        ] {
+            let r = v
+                .depseudonymize_detaille("t1", &format!("Signé par {ecrit} hier."))
+                .await
+                .unwrap();
+            assert_eq!(r.texte, format!("Signé par {attendu} hier."), "{ecrit}");
+            assert_eq!(r.resolus, 1, "{ecrit}");
+            assert!(r.non_resolus.is_empty(), "{ecrit} : {:?}", r.non_resolus);
+        }
+
+        // Un crochet manque : jamais restitué, toujours signalé.
+        for ecrit in ["PERSON_1", "[PERSON_1", "PERSON_1]", r"PERSON\_1"] {
+            let texte = format!("Signé par {ecrit} hier.");
+            let r = v.depseudonymize_detaille("t1", &texte).await.unwrap();
+            assert_eq!(r.texte, texte, "{ecrit} ne doit pas être restitué");
+            assert_eq!(r.resolus, 0, "{ecrit}");
+            assert_eq!(r.non_resolus, vec!["PERSON_1".to_string()], "{ecrit}");
+        }
+
+        // La troncature qui justifie ce refus : « [PERSON_1 » en fin de
+        // réponse coupée peut être le début de « [PERSON_12] ».
+        let r = v.depseudonymize_detaille("t1", "Signé par [PERSON_1").await.unwrap();
+        assert_eq!(r.texte, "Signé par [PERSON_1");
+    }
+
+    /// « Ne restitue jamais au hasard » : une écriture approchante ne rend une
+    /// valeur que si le jeton qu'elle désigne existe dans cet espace.
+    #[tokio::test]
+    async fn une_ecriture_approchante_ne_restitue_que_son_propre_jeton() {
+        let v = vault();
+        let terme = [CustomTerm { typ: "PERSON".into(), value: "Camille Roussel".into() }];
+        v.pseudonymize("t1", "Camille Roussel", &terme).await.unwrap();
+
+        // Jeton d'un type connu, mais jamais attribué : laissé, et signalé.
+        let r = v
+            .depseudonymize_detaille("t1", "[person_7] puis [PERSON 12] puis PERSON_9")
+            .await
+            .unwrap();
+        assert_eq!(r.texte, "[person_7] puis [PERSON 12] puis PERSON_9");
+        assert_eq!(r.resolus, 0);
+        assert_eq!(r.non_resolus, vec!["PERSON_7", "PERSON_12", "PERSON_9"]);
+
+        // Le même jeton vu d'un autre espace : rien n'en sort. Le type n'y a
+        // jamais servi, l'écriture approchante n'y est donc même pas signalée.
+        let r = v.depseudonymize_detaille("autre", "[person_1] et PERSON_1").await.unwrap();
+        assert_eq!(r.texte, "[person_1] et PERSON_1");
+        assert!(r.non_resolus.is_empty(), "{:?}", r.non_resolus);
+        // L'écriture exacte, elle, reste signalée comme avant.
+        let r = v.depseudonymize_detaille("autre", "[PERSON_1]").await.unwrap();
+        assert_eq!(r.texte, "[PERSON_1]");
+        assert_eq!(r.non_resolus, vec!["PERSON_1"]);
+    }
+
+    /// Ce qui a la forme d'un jeton sans en être un ne doit ni changer, ni
+    /// remplir `non_resolus` : une réponse sourcée en est pleine.
+    #[tokio::test]
+    async fn ce_qui_ressemble_a_un_jeton_sans_en_etre_un_est_ignore() {
+        let v = vault();
+        v.pseudonymize("t1", "marie@exemple.fr", &[]).await.unwrap();
+
+        let texte = "Voir [Source 1], [note 2] et [Figure 3] ; encodage UTF_8, \
+                     norme ISO_9001, [x](http://exemple.fr/a_1), article 12.";
+        let r = v.depseudonymize_detaille("t1", texte).await.unwrap();
+        assert_eq!(r.texte, texte);
+        assert_eq!(r.resolus, 0);
+        assert!(r.non_resolus.is_empty(), "{:?}", r.non_resolus);
+
+        // Collé à un mot, ce n'est plus le nom d'un jeton.
+        let r = v.depseudonymize_detaille("t1", "MON_EMAIL_1 et EMAIL_1bis").await.unwrap();
+        assert!(r.non_resolus.is_empty(), "{:?}", r.non_resolus);
+        // Seul, c'en est un — signalé, pas restitué : c'est aussi un nom de colonne.
+        let r = v.depseudonymize_detaille("t1", "la colonne EMAIL_1").await.unwrap();
+        assert_eq!(r.texte, "la colonne EMAIL_1");
+        assert_eq!(r.non_resolus, vec!["EMAIL_1"]);
+    }
+
+    /// Mesuré le 22/12/2026 : « 69003 [LOC_3] ». Le code postal restait en
+    /// clair devant la commune, seul ou derrière une voie sans numéro.
+    #[tokio::test]
+    async fn le_code_postal_suit_la_commune_dans_son_jeton() {
+        let v = vault();
+        let lieux = [
+            CustomTerm { typ: "LOC".into(), value: "Lyon".into() },
+            CustomTerm { typ: "LOC".into(), value: "rue des Lilas".into() },
+        ];
+        for (texte, attendu) in [
+            ("Le siège est à 69003 Lyon.", "Le siège est à [LOC_1]."),
+            ("Elle habite rue des Lilas, 69003 Lyon depuis mars.", "Elle habite [LOC_2], [LOC_1] depuis mars."),
+            ("Camille\n69003 Lyon", "Camille\n[LOC_1]"),
+        ] {
+            let (masque, _) = v.pseudonymize("t1", texte, &lieux).await.unwrap();
+            assert_eq!(masque, attendu, "{texte}");
+            assert_eq!(v.depseudonymize("t1", &masque).await.unwrap(), texte);
+        }
+        // Une espace insécable sépare aussi le code de la commune.
+        let (masque, _) = v.pseudonymize("t1", "à 69003\u{a0}Lyon", &lieux).await.unwrap();
+        assert_eq!(masque, "à [LOC_1]");
+        // Un nombre de cinq chiffres n'est un code postal que devant le lieu.
+        for texte in [
+            "Budget de 35000 euros pour Lyon.",
+            "Réf. A69003 Lyon",
+            "Total 1,69003 Lyon",
+            "Dossier 690031 Lyon",
+            "Code 00123 Lyon",
+            "69003\nLyon",
+        ] {
+            let (masque, _) = v.pseudonymize("t1", texte, &lieux).await.unwrap();
+            assert_eq!(masque, texte.replace("Lyon", "[LOC_3]"), "{texte}");
+        }
     }
 }

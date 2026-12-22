@@ -47,6 +47,14 @@ pub trait VaultStore: Send + Sync {
     async fn blob_for_token(&self, tenant: &str, token: &str)
         -> Result<Option<Vec<u8>>, VaultError>;
 
+    /// Des jetons de ce type ont-ils déjà été attribués dans cet espace ?
+    ///
+    /// Sert à la restitution : « [Source 1] » ou « UTF_8 » ont la forme d'un
+    /// jeton mal recopié, mais ne méritent un signalement que si `SOURCE` ou
+    /// `UTF` sont des types de cet espace. Lit le compteur du type, jamais une
+    /// valeur.
+    async fn type_connu(&self, tenant: &str, typ: &str) -> Result<bool, VaultError>;
+
     /// Remplace le blob de `token` par `nouveau`, **seulement s'il vaut encore
     /// `ancien`**. Renvoie `false` sans rien écrire dans le cas contraire, ou si
     /// le jeton n'existe pas.
@@ -164,6 +172,13 @@ impl VaultStore for InMemoryVaultStore {
             .tokens
             .get(&(tenant.to_owned(), token.to_owned()))
             .cloned())
+    }
+
+    async fn type_connu(&self, tenant: &str, typ: &str) -> Result<bool, VaultError> {
+        let guard = self.inner.lock().map_err(|_| VaultError::Poisoned)?;
+        Ok(guard
+            .counters
+            .contains_key(&(tenant.to_owned(), typ.to_owned())))
     }
 
     async fn replace_blob(
@@ -374,6 +389,13 @@ impl VaultStore for RedisVaultStore {
         Ok(blob)
     }
 
+    async fn type_connu(&self, tenant: &str, typ: &str) -> Result<bool, VaultError> {
+        let mut conn = self.conn.clone();
+        conn.exists(format!("{}:cnt:{typ}", Self::ns(tenant)))
+            .await
+            .map_err(|e| VaultError::Store(e.to_string()))
+    }
+
     async fn replace_blob(
         &self,
         tenant: &str,
@@ -488,6 +510,10 @@ mod tests {
             .expect("enregistrement idempotent");
         assert_eq!(tok, tok2);
         assert_eq!(store.blob_for_token("tenantA", &autre).await.unwrap(), None);
+        // Le type est connu dès qu'un numéro a été réservé, et lui seul.
+        assert!(store.type_connu("tenantA", "EMAIL").await.unwrap());
+        assert!(!store.type_connu("tenantA", "JAMAISVU").await.unwrap());
+        assert!(!store.type_connu("tenant-vide", "EMAIL").await.unwrap());
 
         // Remplacement : seulement si le blob est encore celui qu'on a lu.
         assert!(!store.replace_blob("tenantA", &tok, b"pas le bon", b"x").await.unwrap());

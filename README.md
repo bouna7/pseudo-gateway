@@ -120,7 +120,22 @@ Renvoie `{ "text": "...jetons...", "tokens": [...] }`.
 |---|---|---|
 | `text` | string | Texte contenant des jetons `[TYPE_N]` |
 
-Renvoie `{ "text": "...valeurs réelles..." }`.
+Renvoie `{ "text": "...valeurs réelles...", "unresolved": [...] }`.
+
+Un modèle ne recopie pas toujours un jeton tel qu'il l'a reçu. La restitution
+suit trois règles :
+
+| Écriture dans le texte | Sort |
+|---|---|
+| `[PERSON_1]`, `**[PERSON_1]**` | restitué |
+| `[person_1]`, `[PERSON 1]`, `\[PERSON\_1\]` (les deux crochets sont là) | restitué, **si ce jeton existe dans l'espace** |
+| `PERSON_1`, `[PERSON_1` (un crochet manque) | jamais restitué, inscrit dans `unresolved` |
+
+Rien n'est restitué au hasard : sans ses crochets, `EMAIL_1` est aussi un nom
+de colonne, et un `[PERSON_1` en fin de réponse tronquée peut être le début de
+`[PERSON_12]`. `unresolved` liste tout jeton laissé dans le texte ; une
+écriture approchante n'y figure que si son type a déjà servi dans l'espace, si
+bien que « [Source 1] » ou `UTF_8` n'y apparaissent pas.
 
 ## Proxy de filtrage : branchez-la devant votre API
 
@@ -183,6 +198,14 @@ Ce qu'il faut savoir avant de s'en servir :
   filtre qui laisse passer ce qu'il ne comprend pas ne filtre pas.
 - **Champs épargnés** : `model`, `stop`, `name`, les identifiants et les URL.
   Les masquer casserait l'appel. Tout le reste du texte libre est inspecté.
+- **Consigne au modèle** : quand le corps masqué porte des jetons, le proxy
+  ajoute aux instructions système de la requête une phrase demandant au modèle
+  de les recopier tels quels, sans les traduire, les échapper ni en inventer.
+  Vos propres instructions sont conservées, la consigne vient à leur suite
+  (`system` chez Anthropic, message `system` ou `developer` ailleurs,
+  `systemInstruction` pour Gemini, `instructions` pour l'API Responses). Une
+  requête sans jeton, ou qui n'est pas une conversation (embeddings), part
+  inchangée. `PROXY_TOKEN_HINT=false` éteint cet ajout.
 - **Réponses en flux (SSE)** : prises en charge. Un jeton coupé en deux par la
   découpe réseau est recollé avant restitution.
 - **Cibles joignables** : liste fermée (`PROXY_ALLOWED_HOSTS`), par défaut les
@@ -244,9 +267,23 @@ entité, et « 12 rue des Lilas a Lyon » ressortait en « 12 `[LOC_1]` a `[LOC_
 — or c'est le numéro qui désigne un foyer parmi les quelques centaines d'une rue.
 Il reconnaît « numéro + type de voie », étendu sur le nom de la voie puis sur le
 code postal et la commune s'ils suivent, **sans Presidio** (donc aussi quand il
-est hors service). Il ne reconnaît pas un code postal seul : `\d{5}` suivi d'un
-mot capitalisé attrape aussi « 35000 Euros ». Limites et choix détaillés en tête
-du module.
+est hors service). « 12 bd Voltaire » est reconnu sans le point de
+l'abréviation, devant un nom propre. Il ne reconnaît pas un code postal seul :
+`\d{5}` suivi d'un mot capitalisé attrape aussi « 35000 Euros ». C'est le
+jetonnage qui rattache le code postal à la commune qui le suit, une fois
+celle-ci reconnue comme un lieu : « 69003 Lyon » devient un seul jeton, au lieu
+de « 69003 `[LOC_1]` ». Limites et choix détaillés en tête du module.
+
+Ces cas, et ceux qui restent en clair, se mesurent sur des données fictives :
+
+```bash
+PGW_URL=http://localhost:8080 PGW_KEY=pgw_votre_cle python essais/detection/mesurer.py
+```
+
+Le script lit `essais/detection/cas.json` (noms en minuscules, en-têtes de CV,
+adresses abrégées ou incomplètes) et rend un tableau masqué / en clair. Mesure
+du 22/12/2026 avec Presidio : 27 cas masqués sur 28. Reste en clair un nom de
+famille qui est aussi un mot courant, écrit en minuscules (« lucas petit »).
 
 Ce que le NER rend n'est pas jetonné tel quel (`src/exclusions.rs`). Le modèle
 français lit aussi les documents anglais, et y prend un mot capitalisé inconnu

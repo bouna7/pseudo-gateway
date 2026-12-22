@@ -99,8 +99,9 @@ pub struct DepseudoResp {
     /// Jetons que cet espace n'a pas su restituer : ils ressortent tels quels
     /// dans `text`. Une liste non vide veut dire **restitution partielle** —
     /// à ne pas afficher à un utilisateur sans le signaler. Causes usuelles :
-    /// `tenant_id` différent de celui du masquage, ou jeton inventé par le
-    /// modèle en imitant le format qu'il voyait dans son contexte.
+    /// `tenant_id` différent de celui du masquage, jeton inventé par le
+    /// modèle en imitant le format qu'il voyait dans son contexte, ou jeton
+    /// recopié sans ses crochets (`PERSON_1`), qui n'est jamais restitué.
     #[schema(example = json!(["ORG_1"]))]
     pub unresolved: Vec<String>,
 }
@@ -420,6 +421,10 @@ jamais interprétée ici. Les réponses en flux (SSE) sont prises en charge.
 - **Restitution partielle** : `unresolved` liste les jetons que l'espace n'a
   pas su restituer ; ils ressortent tels quels dans `text`. Une liste non vide
   mérite d'être signalée à l'utilisateur plutôt qu'affichée en l'état.
+- **Jeton recopié de travers** : `[person_1]`, `[PERSON 1]` et
+  `\[PERSON\_1\]` sont restitués, si ce jeton existe dans l'espace. Sans ses
+  deux crochets (`PERSON_1`, `[PERSON_1`), un jeton n'est jamais restitué : il
+  reste dans `text` et figure dans `unresolved`.
 - **Texte déjà masqué** : renvoyer un texte qui contient des jetons est sans
   danger (historique de conversation, document réindexé). Les jetons présents
   sont sanctuarisés : ils ne sont jamais re-masqués.

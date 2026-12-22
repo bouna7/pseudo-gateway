@@ -18,12 +18,16 @@
 //! refusée** (415) au lieu d'être relayée en clair. Un proxy de filtrage qui
 //! laisse passer ce qu'il ne comprend pas ne filtre pas, il donne l'illusion de
 //! filtrer.
+//!
+//! Quand le corps masqué porte des jetons, le proxy ajoute aux instructions
+//! système de la requête une consigne demandant au modèle de les recopier
+//! tels quels (voir [`CONSIGNE`], `PROXY_TOKEN_HINT=false` pour l'éteindre).
 
 use crate::app::AppState;
 use crate::auth::Principal;
 use crate::error::AppError;
 use crate::ner;
-use crate::pseudonymize::CustomTerm;
+use crate::pseudonymize::{self, CustomTerm};
 use axum::body::{Body, Bytes};
 use axum::extract::{Path, RawQuery, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
@@ -59,6 +63,146 @@ pub const HOTES_PAR_DEFAUT: &[&str] = &[
     "localhost",
     "127.0.0.1",
 ];
+
+/// Consigne ajoutée aux instructions système d'une requête relayée.
+///
+/// # Pourquoi
+///
+/// La restitution ne reconnaît qu'un jeton recopié fidèlement. Un modèle qui
+/// ne sait pas ce qu'est `[PERSON_1]` le traduit, l'échappe, lui retire ses
+/// crochets ou en invente un autre ; l'appelant d'un proxy, lui, ne peut pas le
+/// prévenir, puisqu'il ne sait pas que son texte a été masqué. Vérifié le
+/// 22/12/2026 : le proxy n'ajoutait rien à la requête.
+///
+/// # Ce qu'elle évite de dire
+///
+/// Aucun exemple de jeton réel. Écrire « comme [PERSON_1] » inviterait le
+/// modèle à citer ce jeton-là, et un jeton cité à tort est restitué comme un
+/// autre : c'est une vraie personne qui apparaîtrait dans la réponse.
+/// `[TYPE_N]` n'est pas un jeton, la restitution le laisse intact.
+///
+/// En anglais : c'est la langue que tous les modèles relayés suivent le mieux
+/// pour une instruction, quelle que soit celle de la conversation.
+pub const CONSIGNE: &str = "Privacy filter notice: some personal data in this conversation has \
+been replaced by placeholders written as an uppercase word, an underscore and a number inside \
+square brackets, in the form [TYPE_N]. Treat each placeholder as the value it stands for. \
+Whenever you refer to one, copy it exactly, character for character, brackets included: do not \
+translate, reformat, escape, split or renumber it, and never write a placeholder that does not \
+appear in the conversation.";
+
+/// Ajoute [`CONSIGNE`] aux instructions système d'une requête de conversation.
+/// Renvoie `false`, sans rien toucher, si le corps n'en est pas une.
+///
+/// Une requête qui porte déjà des instructions système les garde : la consigne
+/// est ajoutée **à la suite**, dans le même emplacement. Un second message
+/// système serait refusé par certains modèles locaux, et placer le nôtre
+/// devant décalerait le préfixe que les fournisseurs mettent en cache.
+///
+/// | Forme du corps | Emplacement |
+/// |---|---|
+/// | `messages`, chemin en `/messages` ou clé `system` (Anthropic) | `system` |
+/// | `messages` (OpenAI, Mistral, Groq, Ollama…) | message de rôle `system` ou `developer` |
+/// | `contents` (Gemini) | `systemInstruction.parts` |
+/// | `input`, chemin en `/responses` (OpenAI Responses) | `instructions` |
+///
+/// Tout le reste — embeddings, complétion simple, transcription — n'a pas
+/// d'instructions système : la requête part telle quelle.
+fn ajouter_consigne(document: &mut Value, chemin: &str) -> bool {
+    let Some(corps) = document.as_object_mut() else {
+        return false;
+    };
+    let dernier = chemin
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let bloc = || serde_json::json!({"type": "text", "text": CONSIGNE});
+    // Texte, ou liste de blocs de texte : les deux formes qu'acceptent les API.
+    let completer = |valeur: &mut Value| -> bool {
+        match valeur {
+            Value::String(s) if s.contains(CONSIGNE) => true,
+            Value::String(s) => {
+                if !s.trim().is_empty() {
+                    s.push_str("\n\n");
+                }
+                s.push_str(CONSIGNE);
+                true
+            }
+            Value::Array(blocs) => {
+                blocs.push(bloc());
+                true
+            }
+            _ => false,
+        }
+    };
+
+    if corps.get("messages").is_some_and(Value::is_array) {
+        if dernier == "messages" || corps.contains_key("system") {
+            return match corps.get_mut("system") {
+                None | Some(Value::Null) => {
+                    corps.insert("system".into(), Value::String(CONSIGNE.into()));
+                    true
+                }
+                Some(existant) => completer(existant),
+            };
+        }
+        let Some(Value::Array(messages)) = corps.get_mut("messages") else {
+            return false;
+        };
+        let systeme = messages.iter_mut().find(|m| {
+            matches!(m.get("role").and_then(Value::as_str), Some("system" | "developer"))
+        });
+        if let Some(contenu) = systeme.and_then(|m| m.get_mut("content")) {
+            if completer(contenu) {
+                return true;
+            }
+        }
+        messages.insert(0, serde_json::json!({"role": "system", "content": CONSIGNE}));
+        return true;
+    }
+
+    if corps.get("contents").is_some_and(Value::is_array) {
+        let cle = if corps.contains_key("system_instruction") {
+            "system_instruction"
+        } else {
+            "systemInstruction"
+        };
+        return match corps.get_mut(cle) {
+            None | Some(Value::Null) => {
+                corps.insert(cle.into(), serde_json::json!({"parts": [{"text": CONSIGNE}]}));
+                true
+            }
+            Some(existant) => match existant.get_mut("parts") {
+                Some(Value::Array(parts)) => {
+                    parts.push(serde_json::json!({"text": CONSIGNE}));
+                    true
+                }
+                _ => false,
+            },
+        };
+    }
+
+    if dernier == "responses" && corps.contains_key("input") {
+        return match corps.get_mut("instructions") {
+            None | Some(Value::Null) => {
+                corps.insert("instructions".into(), Value::String(CONSIGNE.into()));
+                true
+            }
+            Some(Value::String(s)) => {
+                if !s.contains(CONSIGNE) {
+                    if !s.trim().is_empty() {
+                        s.push_str("\n\n");
+                    }
+                    s.push_str(CONSIGNE);
+                }
+                true
+            }
+            Some(_) => false,
+        };
+    }
+    false
+}
 
 /// Clés JSON dont la valeur n'est **jamais** du texte libre : la masquer
 /// casserait l'appel. `model` choisit le modèle, `stop` est une séquence
@@ -435,11 +579,13 @@ fn inspectable(content_type: &str) -> Option<bool> {
     }
 }
 
-/// Masque le corps de la requête avant de la relayer.
+/// Masque le corps de la requête avant de la relayer. `chemin` est celui de
+/// l'API cible : il dit où cette API attend ses instructions système.
 async fn masquer_corps(
     st: &AppState,
     tenant: &str,
     content_type: &str,
+    chemin: &str,
     corps: &Bytes,
 ) -> Result<Bytes, AppError> {
     if corps.is_empty() {
@@ -479,11 +625,19 @@ async fn masquer_corps(
             "corps trop fragmenté : plus de {MAX_CHAINES} champs texte à inspecter"
         )));
     }
-    for (chemin, texte) in chaines {
+    let mut jetons = false;
+    for (emplacement, texte) in chaines {
         let masque = masquer_texte(st, tenant, &texte).await?;
+        jetons = jetons || pseudonymize::contient_un_jeton(&masque);
         if masque != texte {
-            remplacer(&mut document, &chemin, masque);
+            remplacer(&mut document, &emplacement, masque);
         }
+    }
+    // Après le masquage, pour que la consigne ne soit pas elle-même inspectée ;
+    // et seulement si le modèle va lire des jetons : une requête qui n'en
+    // porte pas part exactement comme elle est arrivée.
+    if jetons && st.proxy_consigne {
+        ajouter_consigne(&mut document, chemin);
     }
     let corps = serde_json::to_vec(&document)
         .map_err(|e| AppError::BadRequest(format!("corps JSON non ré-encodable : {e}")))?;
@@ -539,25 +693,16 @@ async fn restituer_corps(
 /// méconnaissables, et le lecteur verrait passer des jetons au lieu des vraies
 /// valeurs. On retient donc la fin dès qu'elle peut encore devenir un jeton.
 fn coupe_sur_jeton(texte: &str) -> usize {
+    // Début possible d'un jeton, écriture approchante comprise (`[person_1]`,
+    // `[PERSON 1]`) : des lettres, puis un séparateur, puis des chiffres.
+    static DEBUT_DE_JETON: Lazy<regex::Regex> = Lazy::new(|| {
+        regex::Regex::new(r"^\[[A-Za-z]{0,32}(?:[_ ]\d{0,10})?$").expect("regex valide")
+    });
     match texte.rfind('[') {
-        Some(i) => {
-            let fin = &texte[i + 1..];
-            // Un jeton se ferme par `]` : si la fermeture est là, plus rien à attendre.
-            if fin.contains(']') {
-                return texte.len();
-            }
-            // Forme possible d'un jeton en cours : TYPE, puis `_`, puis des chiffres.
-            let plausible = fin.len() < 32
-                && fin
-                    .chars()
-                    .all(|c| c.is_ascii_uppercase() || c == '_' || c.is_ascii_digit());
-            if plausible {
-                i
-            } else {
-                texte.len()
-            }
-        }
-        None => texte.len(),
+        // Un jeton se ferme par `]` : si la fermeture est là, plus rien à attendre.
+        Some(i) if texte[i..].contains(']') => texte.len(),
+        Some(i) if DEBUT_DE_JETON.is_match(&texte[i..]) => i,
+        _ => texte.len(),
     }
 }
 
@@ -697,7 +842,7 @@ pub async fn relayer(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string();
-    let corps_masque = masquer_corps(&st, &tenant, &content_type, &corps).await?;
+    let corps_masque = masquer_corps(&st, &tenant, &content_type, chemin, &corps).await?;
 
     let mut relayees = HeaderMap::new();
     for (nom, valeur) in headers.iter() {
@@ -803,6 +948,86 @@ pub async fn mode_emploi() -> (StatusCode, axum::Json<serde_json::Value>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    /// Chaque API range ses instructions système ailleurs : la consigne doit
+    /// arriver là où l'API les attend, à la suite de celles de l'appelant.
+    #[test]
+    fn la_consigne_va_la_ou_l_api_attend_ses_instructions() {
+        let apres = |mut corps: Value, chemin: &str| {
+            assert!(ajouter_consigne(&mut corps, chemin), "{chemin}");
+            corps
+        };
+        // Anthropic : `system` au premier niveau, absent, en texte ou en blocs.
+        let question = json!([{"role": "user", "content": "Qui est [PERSON_1] ?"}]);
+        assert_eq!(
+            apres(json!({"messages": question}), "v1/messages"),
+            json!({"messages": question, "system": CONSIGNE})
+        );
+        assert_eq!(
+            apres(json!({"messages": question, "system": "Sois bref."}), "v1/messages")["system"],
+            format!("Sois bref.\n\n{CONSIGNE}")
+        );
+        assert_eq!(
+            apres(
+                json!({"messages": question, "system": [
+                    {"type": "text", "text": "Sois bref.", "cache_control": {"type": "ephemeral"}}
+                ]}),
+                "anthropic/v1/messages/"
+            )["system"],
+            json!([
+                {"type": "text", "text": "Sois bref.", "cache_control": {"type": "ephemeral"}},
+                {"type": "text", "text": CONSIGNE}
+            ])
+        );
+        // Gemini : `systemInstruction.parts`, sous l'écriture déjà employée.
+        let contenu = json!([{"role": "user", "parts": [{"text": "Qui est [PERSON_1] ?"}]}]);
+        assert_eq!(
+            apres(json!({"contents": contenu}), "v1beta/models/gemini-pro:generateContent"),
+            json!({"contents": contenu, "systemInstruction": {"parts": [{"text": CONSIGNE}]}})
+        );
+        assert_eq!(
+            apres(
+                json!({"contents": contenu, "system_instruction": {"parts": [{"text": "Sois bref."}]}}),
+                "v1beta/models/gemini-pro:generateContent"
+            )["system_instruction"],
+            json!({"parts": [{"text": "Sois bref."}, {"text": CONSIGNE}]})
+        );
+        // OpenAI Responses : `instructions`.
+        assert_eq!(
+            apres(json!({"input": "Qui est [PERSON_1] ?"}), "v1/responses")["instructions"],
+            CONSIGNE
+        );
+        assert_eq!(
+            apres(json!({"input": "x", "instructions": "Sois bref."}), "v1/responses")["instructions"],
+            format!("Sois bref.\n\n{CONSIGNE}")
+        );
+        // Déjà présente (deux passerelles en chaîne) : pas répétée.
+        let deja = json!({"messages": [{"role": "system", "content": CONSIGNE}]});
+        assert_eq!(apres(deja.clone(), "v1/chat/completions"), deja);
+    }
+
+    /// Ce qui n'est pas une conversation part tel quel : y glisser un champ
+    /// inconnu ferait refuser l'appel par l'API cible.
+    #[test]
+    fn la_consigne_ne_touche_pas_ce_qui_n_est_pas_une_conversation() {
+        for (corps, chemin) in [
+            (json!({"model": "m", "input": "[EMAIL_1]"}), "v1/embeddings"),
+            (json!({"model": "m", "prompt": "[EMAIL_1]"}), "v1/completions"),
+            (json!(["[EMAIL_1]"]), "v1/chat/completions"),
+            (json!({"messages": "pas une liste"}), "v1/chat/completions"),
+            // Des instructions dans une forme inconnue : on n'y touche pas.
+            (json!({"messages": [], "system": 42}), "v1/messages"),
+            (json!({"contents": [], "systemInstruction": "texte nu"}), "v1/x:generateContent"),
+        ] {
+            let mut apres = corps.clone();
+            assert!(!ajouter_consigne(&mut apres, chemin), "{corps}");
+            assert_eq!(apres, corps);
+        }
+        // La consigne ne contient aucun jeton : citée par le modèle, elle
+        // traverse la restitution sans rien faire apparaître.
+        assert!(!pseudonymize::contient_un_jeton(CONSIGNE));
+    }
 
     #[test]
     fn liste_par_defaut_sans_configuration() {
@@ -995,6 +1220,11 @@ mod tests {
         assert_eq!(coupe_sur_jeton("voici [PERSON_1"), 6);
         // Un crochet qui ne peut pas devenir un jeton ne bloque pas le flux.
         assert_eq!(coupe_sur_jeton("un [tableau de bord"), 19);
+        // Écritures approchantes, restituées elles aussi : même retenue.
+        assert_eq!(coupe_sur_jeton("voici [person_"), 6);
+        assert_eq!(coupe_sur_jeton("voici [PERSON 1"), 6);
+        assert_eq!(coupe_sur_jeton("voici [PERSON 1 a"), 17);
+        assert_eq!(coupe_sur_jeton("voir [1"), 7);
         let long = format!("x [{}", "A".repeat(40));
         assert_eq!(coupe_sur_jeton(&long), long.len());
     }

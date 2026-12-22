@@ -65,7 +65,7 @@ pub(crate) fn base(value: &str) -> String {
 }
 
 /// Longueur maximale d'un type de jeton fourni par l'appelant.
-const TYPE_MAX: usize = 32;
+pub(crate) const TYPE_MAX: usize = 32;
 
 /// Le type d'un terme fourni par l'appelant, ramené à la seule forme qu'un
 /// jeton sait porter : des majuscules ASCII.

@@ -24,10 +24,12 @@
 //!
 //! # Ce qu'il ne couvre pas, et pourquoi
 //!
-//! Un code postal **seul** (« 75011 Paris » en tête de CV) n'est pas reconnu :
-//! `\d{5}` suivi d'un mot capitalisé attrape aussi « 35000 Euros », et masquer
-//! un montant coûte à la compréhension du texte plus que ce cas ne rapporte.
-//! La commune, elle, reste couverte par le NER.
+//! Un code postal **seul** (« 75011 Paris » en tête de CV) n'est pas reconnu
+//! ici : `\d{5}` suivi d'un mot capitalisé attrape aussi « 35000 Euros », et
+//! masquer un montant coûte à la compréhension du texte plus que ce cas ne
+//! rapporte. La commune reste couverte par le NER, et c'est le jetonnage qui
+//! lui rattache le code postal qui la précède, une fois qu'elle est reconnue
+//! comme un lieu (`pseudonymize::rattacher_codes_postaux`).
 //!
 //! Deux types de voie ambigus sont écartés volontairement : « cours » et
 //! « voie », qui feraient de « 3 cours de maths » et « 2 voies de circulation »
@@ -48,6 +50,18 @@ static ANCRE: Lazy<Regex> = Lazy::new(|| {
         r"(?i)\b\d{1,4}\s*(?:bis|ter|quater)?\s*,?\s*(?:(?:grande rue|rue|avenue|boulevard|impasse|all[ée]e|chemin|route|place|quai|square|passage|faubourg|esplanade|r[ée]sidence|lotissement|hameau|sentier|promenade|parvis|rond-point|lieu-dit)\b|(?:av|bd|bld|blvd|pl|rte|imp|all|ch)\.)",
     )
     .expect("regex d'ancre d'adresse valide")
+});
+
+/// Boulevard abrégé **sans** son point : « 12 bd Voltaire ».
+///
+/// Mesuré le 22/12/2026 : l'adresse entière restait en clair, le point exigé
+/// par [`ANCRE`] n'étant presque jamais écrit. L'abréviation nue n'est retenue
+/// que devant un nom propre ([`suivi_d_un_nom_propre`]) — « j'ai lu 12 bd cet
+/// été » n'est pas une adresse. Seul le boulevard est concerné : « 52 av JC »
+/// est une date, et les autres abréviations nues sont des mots courants.
+static ANCRE_NUE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?i)\b\d{1,4}\s*(?:bis|ter|quater)?\s*,?\s*(?:bd|bld|blvd)\b")
+        .expect("regex d'ancre abrégée valide")
 });
 
 /// Séparateur entre deux mots d'une adresse : espaces, au plus une virgule et
@@ -96,17 +110,53 @@ const MAX_OCTETS: usize = 60;
 
 /// Plages d'octets des adresses trouvées dans `text`, dans l'ordre du texte.
 pub fn trouver(text: &str) -> Vec<(usize, usize)> {
+    let mut ancres: Vec<(usize, usize)> =
+        ANCRE.find_iter(text).map(|m| (m.start(), m.end())).collect();
+    for m in ANCRE_NUE.find_iter(text) {
+        let deja = ancres.iter().any(|(d, f)| m.start() < *f && *d < m.end());
+        if !deja && suivi_d_un_nom_propre(text, m.end()) {
+            ancres.push((m.start(), m.end()));
+        }
+    }
+    ancres.sort_unstable();
+
     let mut out: Vec<(usize, usize)> = Vec::new();
-    for m in ANCRE.find_iter(text) {
+    for (debut, fin_ancre) in ancres {
         // Une plage étendue peut recouvrir l'ancre suivante : la première gagne.
         if let Some((_, fin)) = out.last() {
-            if m.start() < *fin {
+            if debut < *fin {
                 continue;
             }
         }
-        out.push((m.start(), etendre(text, m.end())));
+        out.push((debut, etendre(text, fin_ancre)));
     }
     out
+}
+
+/// Ce qui suit `depuis` est-il un nom propre, particules passées (« de la
+/// République », « de l'Europe ») ? Une majuscule initiale en tient lieu : c'est
+/// ce qui distingue « 12 bd Voltaire » de « 12 bd lues cet été ».
+fn suivi_d_un_nom_propre(text: &str, depuis: usize) -> bool {
+    let mut curseur = depuis;
+    for _ in 0..4 {
+        let reste = &text[curseur..];
+        let saut = reste.len() - reste.trim_start_matches([' ', '\t', '\u{a0}']).len();
+        if saut == 0 {
+            return false;
+        }
+        let mot = mot_a(text, curseur + saut);
+        if mot.is_empty() {
+            return false;
+        }
+        curseur += saut + mot.len();
+        if PARTICULES.contains(&normalize::base(mot).as_str()) {
+            continue;
+        }
+        // « l'Europe », « d'Italie » : le nom commence après l'apostrophe.
+        let nom = mot.rsplit(['\'', '\u{2019}']).next().unwrap_or(mot);
+        return nom.chars().next().is_some_and(char::is_uppercase);
+    }
+    false
 }
 
 /// Fin de l'adresse dont l'ancre s'arrête à `apres_ancre`.
@@ -331,6 +381,24 @@ mod tests {
     fn une_adresse_sans_nom_de_voie_reste_une_adresse() {
         // « 12 rue » seul : l'ancre suffit, rien à étendre.
         assert_eq!(trouvees("12 rue, puis à gauche"), vec!["12 rue"]);
+    }
+
+    /// Mesuré le 22/12/2026 : « 12 bd Voltaire, 75011 Paris » partait en clair.
+    #[test]
+    fn le_boulevard_abrege_sans_point_est_une_adresse() {
+        assert_eq!(
+            trouvees("Le cabinet est au 12 bd Voltaire, 75011 Paris."),
+            vec!["12 bd Voltaire, 75011 Paris"]
+        );
+        assert_eq!(trouvees("au 3 bis Bd de la République"), vec!["3 bis Bd de la République"]);
+        assert_eq!(trouvees("au 8 blvd de l'Europe"), vec!["8 blvd de l'Europe"]);
+        assert_eq!(trouvees("7 BLD SAINT-MICHEL"), vec!["7 BLD SAINT-MICHEL"]);
+        // Avec son point, l'ancre habituelle suffit : une seule adresse.
+        assert_eq!(trouvees("12 bd. Voltaire"), vec!["12 bd. Voltaire"]);
+        // Sans nom propre derrière, ce n'est pas une adresse.
+        for texte in ["j'ai lu 12 bd cet été", "12 bd de plus", "il reste 3 bd", "12 bdx Voltaire"] {
+            assert!(trouvees(texte).is_empty(), "{texte}");
+        }
     }
 
     #[test]

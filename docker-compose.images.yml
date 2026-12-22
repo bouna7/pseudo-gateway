@@ -96,6 +96,7 @@ services:
       # Proxy de filtrage : hotes joignables (none = proxy eteint).
       PROXY_ALLOWED_HOSTS: ${PROXY_ALLOWED_HOSTS:-}
       PROXY_TIMEOUT_SECS: ${PROXY_TIMEOUT_SECS:-120}
+      PROXY_TOKEN_HINT: ${PROXY_TOKEN_HINT:-true}
       PRESIDIO_TIMEOUT_MS: ${PRESIDIO_TIMEOUT_MS:-4000}
       # ALLOW_INSECURE n'est VOLONTAIREMENT pas transmis : il desactive la garde
       # qui refuse de demarrer sans clé. Il n'a pas sa place dans un déploiement.

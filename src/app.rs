@@ -42,6 +42,9 @@ pub struct AppState {
     /// Délai d'un appel relayé : un modèle met couramment plus de 30 s à
     /// répondre, bien au-delà du `REQUEST_TIMEOUT_SECS` du reste de l'API.
     pub proxy_timeout: Duration,
+    /// Le proxy demande au modèle de recopier les jetons tels quels
+    /// (`PROXY_TOKEN_HINT`, actif par défaut). Voir `proxy::CONSIGNE`.
+    pub proxy_consigne: bool,
 }
 
 impl AppState {
@@ -407,6 +410,7 @@ mod tests {
             // Les tests du proxy visent une cible locale qu'ils lancent eux-mêmes.
             proxy_hosts: Some(Arc::new(vec!["127.0.0.1".to_string()])),
             proxy_timeout: Duration::from_secs(5),
+            proxy_consigne: true,
         }
     }
 
@@ -590,7 +594,8 @@ mod tests {
                     // Le modèle répond en reprenant ce qu'il a reçu : c'est la
                     // façon la plus directe de vérifier ce qu'il a vu.
                     let recu: Value = serde_json::from_str(&corps).unwrap();
-                    let texte = recu["messages"][0]["content"].as_str().unwrap();
+                    let messages = recu["messages"].as_array().unwrap();
+                    let texte = messages.last().unwrap()["content"].as_str().unwrap();
                     Json(json!({
                         "model": "gpt-4o",
                         "choices": [{"message": {"role": "assistant", "content": format!("Vu : {texte}")}}]
@@ -641,6 +646,135 @@ mod tests {
         assert_eq!(
             corps["choices"][0]["message"]["content"],
             "Vu : Écrire à marie@exemple.fr"
+        );
+        // 5) Le modèle a été prévenu : la requête n'avait pas d'instructions
+        //    système, la consigne en devient le premier message.
+        let vu: Value = serde_json::from_str(&corps_vu).unwrap();
+        assert_eq!(
+            vu["messages"],
+            json!([
+                {"role": "system", "content": crate::proxy::CONSIGNE},
+                {"role": "user", "content": "Écrire à [EMAIL_1]"}
+            ])
+        );
+    }
+
+    /// Relaie `corps` vers une fausse API de conversation et renvoie ce que
+    /// celle-ci a reçu.
+    async fn corps_relaye(st: AppState, chemin: &str, corps: Value) -> Value {
+        std::env::set_var("PRESIDIO_URL", "http://127.0.0.1:1"); // NER indisponible → regex
+        let vu = Arc::new(std::sync::Mutex::new(None::<String>));
+        let note = vu.clone();
+        let port = cible(Router::new().fallback(move |recu: String| {
+            let note = note.clone();
+            async move {
+                *note.lock().unwrap() = Some(recu);
+                Json(json!({"ok": true}))
+            }
+        }))
+        .await;
+        let app = app(st);
+        let cle = compte(&app).await;
+        let requete = Request::builder()
+            .method("POST")
+            .uri(format!("/proxy/127.0.0.1:{port}/{chemin}"))
+            .header("content-type", "application/json")
+            .header("x-api-key", &cle)
+            .body(Body::from(corps.to_string()))
+            .unwrap();
+        let reponse = app.clone().oneshot(requete).await.unwrap();
+        assert_eq!(reponse.status(), StatusCode::OK);
+        let recu = vu.lock().unwrap().clone().expect("la cible a été appelée");
+        serde_json::from_str(&recu).unwrap()
+    }
+
+    /// « Sans casser les requêtes qui ont déjà un message système » : il reste
+    /// le seul, à sa place, avec son texte — la consigne vient à la suite.
+    #[tokio::test]
+    async fn proxy_complete_les_instructions_systeme_sans_les_remplacer() {
+        let consigne = crate::proxy::CONSIGNE;
+        let vu = corps_relaye(
+            state(0),
+            "v1/chat/completions",
+            json!({
+                "model": "gpt-4o",
+                "messages": [
+                    {"role": "system", "content": "Tu réponds en une phrase."},
+                    {"role": "user", "content": "Écrire à marie@exemple.fr"},
+                    {"role": "assistant", "content": "C'est fait."},
+                    {"role": "user", "content": "Merci."}
+                ]
+            }),
+        )
+        .await;
+        let messages = vu["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 4, "aucun message ajouté : {vu}");
+        assert_eq!(
+            messages[0],
+            json!({"role": "system", "content": format!("Tu réponds en une phrase.\n\n{consigne}")})
+        );
+        assert_eq!(messages[1]["content"], "Écrire à [EMAIL_1]");
+        assert_eq!(messages[3], json!({"role": "user", "content": "Merci."}));
+
+        // Instructions en blocs de texte : un bloc de plus, les autres intacts.
+        let vu = corps_relaye(
+            state(0),
+            "v1/chat/completions",
+            json!({
+                "messages": [
+                    {"role": "developer", "content": [{"type": "text", "text": "Sois bref."}]},
+                    {"role": "user", "content": "Écrire à marie@exemple.fr"}
+                ]
+            }),
+        )
+        .await;
+        assert_eq!(
+            vu["messages"][0],
+            json!({"role": "developer", "content": [
+                {"type": "text", "text": "Sois bref."},
+                {"type": "text", "text": consigne}
+            ]})
+        );
+        assert_eq!(vu["messages"].as_array().unwrap().len(), 2);
+    }
+
+    /// La consigne ne part que si le modèle va lire des jetons, et jamais quand
+    /// l'exploitant l'a éteinte : dans les deux cas la requête arrive intacte.
+    #[tokio::test]
+    async fn proxy_n_ajoute_rien_sans_jeton_ni_quand_la_consigne_est_eteinte() {
+        let sans_donnee = json!({
+            "model": "gpt-4o",
+            "messages": [{"role": "user", "content": "Quelle heure est-il ?"}]
+        });
+        assert_eq!(
+            corps_relaye(state(0), "v1/chat/completions", sans_donnee.clone()).await,
+            sans_donnee
+        );
+
+        let mut eteinte = state(0);
+        eteinte.proxy_consigne = false;
+        let vu = corps_relaye(
+            eteinte,
+            "v1/chat/completions",
+            json!({"messages": [{"role": "user", "content": "Écrire à marie@exemple.fr"}]}),
+        )
+        .await;
+        assert_eq!(
+            vu,
+            json!({"messages": [{"role": "user", "content": "Écrire à [EMAIL_1]"}]})
+        );
+
+        // Une requête qui n'est pas une conversation n'a pas d'instructions
+        // système : on masque, on n'ajoute rien.
+        let vu = corps_relaye(
+            state(0),
+            "v1/embeddings",
+            json!({"model": "text-embedding-3-small", "input": "Écrire à marie@exemple.fr"}),
+        )
+        .await;
+        assert_eq!(
+            vu,
+            json!({"model": "text-embedding-3-small", "input": "Écrire à [EMAIL_1]"})
         );
     }
 

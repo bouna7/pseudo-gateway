@@ -255,6 +255,7 @@ const OPTIONS: &[&str] = &[
     "REQUEST_TIMEOUT_SECS",
     "PROXY_ALLOWED_HOSTS",
     "PROXY_TIMEOUT_SECS",
+    "PROXY_TOKEN_HINT",
     "VAULT_STORE",
     "REDIS_URL",
     "PRESIDIO_URL",
@@ -546,6 +547,13 @@ async fn main() {
         ),
         None => tracing::info!("proxy de filtrage désactivé (PROXY_ALLOWED_HOSTS=none)"),
     }
+    let proxy_consigne = env_flag_actif("PROXY_TOKEN_HINT");
+    if proxy_hosts.is_some() && !proxy_consigne {
+        tracing::info!(
+            "proxy : aucune consigne ajoutée aux requêtes (PROXY_TOKEN_HINT=false) — \
+             au modèle de recopier les jetons sans qu'on le lui demande"
+        );
+    }
     let state = AppState {
         vault: Arc::new(Vault::new(keyring, store)),
         api_key,
@@ -563,6 +571,7 @@ async fn main() {
         trust_proxy,
         proxy_hosts: proxy_hosts.clone().map(Arc::new),
         proxy_timeout: Duration::from_secs(env_parse("PROXY_TIMEOUT_SECS", 120)),
+        proxy_consigne,
     };
 
     let http = HttpConfig {
