@@ -828,6 +828,407 @@ mod tests {
         );
     }
 
+    /// Fait passer par le proxy un flux SSE émis morceau par morceau par une
+    /// cible locale, et rend ce que l'appelant reçoit.
+    async fn flux_par_le_proxy(app: &Router, cle: &str, morceaux: Vec<String>) -> String {
+        let morceaux = morceaux.into_iter().map(String::into_bytes).collect();
+        flux_d_octets_par_le_proxy(app, cle, morceaux).await
+    }
+
+    /// Même chose, la découpe réseau étant choisie à l'octet près.
+    async fn flux_d_octets_par_le_proxy(
+        app: &Router,
+        cle: &str,
+        morceaux: Vec<Vec<u8>>,
+    ) -> String {
+        let port = cible(Router::new().route(
+            "/flux",
+            get(move || {
+                let morceaux = morceaux.clone();
+                async move {
+                    let morceaux = morceaux
+                        .into_iter()
+                        .map(|m| Ok::<_, std::io::Error>(axum::body::Bytes::from(m)));
+                    axum::response::Response::builder()
+                        .header("content-type", "text/event-stream")
+                        .body(Body::from_stream(futures_util::stream::iter(morceaux)))
+                        .unwrap()
+                }
+            }),
+        ))
+        .await;
+        let requete = Request::builder()
+            .method("GET")
+            .uri(format!("/proxy/127.0.0.1:{port}/flux"))
+            .header("x-api-key", cle)
+            .body(Body::empty())
+            .unwrap();
+        let reponse = app.clone().oneshot(requete).await.unwrap();
+        assert_eq!(reponse.status(), StatusCode::OK);
+        let recu = to_bytes(reponse.into_body(), usize::MAX).await.unwrap();
+        String::from_utf8(recu.to_vec()).unwrap()
+    }
+
+    /// Lit un flux SSE comme le fait le client d'un fournisseur : chaque ligne
+    /// `data:` (hors `[DONE]`) doit être un document JSON à elle seule, et le
+    /// texte de la réponse est la suite des `choices[0].delta.content`.
+    fn texte_des_deltas(recu: &str) -> String {
+        let mut texte = String::new();
+        for ligne in recu.lines() {
+            if ligne.is_empty() || ligne.starts_with(':') {
+                continue;
+            }
+            let charge = ligne
+                .strip_prefix("data:")
+                .unwrap_or_else(|| panic!("ligne hors du format SSE : {ligne:?}\nflux : {recu:?}"))
+                .trim_start();
+            if charge == "[DONE]" {
+                continue;
+            }
+            let evenement: Value = serde_json::from_str(charge)
+                .unwrap_or_else(|e| panic!("ligne data: non JSON ({e}) : {ligne:?}\nflux : {recu:?}"));
+            if let Some(delta) = evenement["choices"][0]["delta"]["content"].as_str() {
+                texte.push_str(delta);
+            }
+        }
+        texte
+    }
+
+    /// Un événement de flux au format des « chat completions ».
+    fn delta(contenu: &str) -> String {
+        format!(
+            "data: {}\n\n",
+            json!({"choices": [{"index": 0, "delta": {"content": contenu}}]})
+        )
+    }
+
+    /// Une adresse repliée sur deux lignes est stockée avec son saut de ligne.
+    /// Restituée telle quelle dans une ligne `data:`, elle rend le JSON
+    /// invalide et coupe l'événement SSE en deux.
+    #[tokio::test]
+    async fn proxy_flux_sse_reste_du_json_quand_la_valeur_porte_un_saut_de_ligne() {
+        std::env::set_var("PRESIDIO_URL", "http://127.0.0.1:1");
+        let app = app(state(0));
+        let cle = compte(&app).await;
+        let (s, p) = call(
+            &app,
+            "POST",
+            "/v1/pseudonymize",
+            Some(("x-api-key", &cle)),
+            json!({"text": "Livrer au 12 rue des Lilas\n75011 Paris Cedex"}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(p["text"], "Livrer au [ADDRESS_1]");
+
+        let recu = flux_par_le_proxy(
+            &app,
+            &cle,
+            vec![delta("Adresse : [ADDRESS_1]."), "data: [DONE]\n\n".into()],
+        )
+        .await;
+        assert_eq!(
+            texte_des_deltas(&recu),
+            "Adresse : 12 rue des Lilas\n75011 Paris Cedex."
+        );
+    }
+
+    /// Même défaut avec un guillemet ou une barre oblique inverse : la valeur
+    /// ferme la chaîne JSON qui la porte.
+    #[tokio::test]
+    async fn proxy_flux_sse_reste_du_json_quand_la_valeur_porte_un_guillemet() {
+        std::env::set_var("PRESIDIO_URL", "http://127.0.0.1:1");
+        let app = app(state(0));
+        let cle = compte(&app).await;
+        let (s, p) = call(
+            &app,
+            "POST",
+            "/v1/pseudonymize",
+            Some(("x-api-key", &cle)),
+            json!({
+                "text": r#"Contrat signé avec SCI "Les Lilas" \ Nord hier."#,
+                "custom_terms": [{"type": "ORG", "value": r#"SCI "Les Lilas" \ Nord"#}]
+            }),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(p["text"], "Contrat signé avec [ORG_1] hier.");
+
+        let recu = flux_par_le_proxy(
+            &app,
+            &cle,
+            vec![delta("Société : [ORG_1]."), "data: [DONE]\n\n".into()],
+        )
+        .await;
+        assert_eq!(
+            texte_des_deltas(&recu),
+            r#"Société : SCI "Les Lilas" \ Nord."#
+        );
+    }
+
+    /// Les fournisseurs découpent le texte en deltas : un jeton arrive
+    /// couramment en plusieurs événements complets, chacun valide à lui seul.
+    /// Le lecteur doit recevoir la valeur, pas les morceaux du jeton.
+    #[tokio::test]
+    async fn proxy_flux_sse_restitue_un_jeton_reparti_sur_plusieurs_evenements() {
+        std::env::set_var("PRESIDIO_URL", "http://127.0.0.1:1");
+        let app = app(state(0));
+        let cle = compte(&app).await;
+        let (s, p) = call(
+            &app,
+            "POST",
+            "/v1/pseudonymize",
+            Some(("x-api-key", &cle)),
+            json!({"text": "Écrire à marie@exemple.fr"}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(p["text"], "Écrire à [EMAIL_1]");
+
+        // Deux événements, puis le découpage le plus fin qu'un modèle produise.
+        for morceaux in [
+            vec!["Écrire à [EMAIL", "_1] demain."],
+            vec!["Écrire à ", "[", "EMAIL", "_", "1", "]", " demain."],
+            // Écriture approchante, restituée elle aussi : même recollage.
+            vec!["Écrire à [email", "_1] demain."],
+            vec!["Écrire à [EMAIL", " 1", "] demain."],
+        ] {
+            let mut flux: Vec<String> = morceaux.iter().map(|m| delta(m)).collect();
+            flux.push("data: [DONE]\n\n".into());
+            let recu = flux_par_le_proxy(&app, &cle, flux).await;
+            assert_eq!(
+                texte_des_deltas(&recu),
+                "Écrire à marie@exemple.fr demain.",
+                "découpage {morceaux:?}, flux reçu : {recu:?}"
+            );
+            assert!(recu.contains("data: [DONE]"), "{recu:?}");
+        }
+    }
+
+    /// Un début de jeton que rien ne vient compléter n'est pas un jeton : le
+    /// texte doit arriver entier, dans l'ordre, et un flux où il n'y a rien à
+    /// restituer repart octet pour octet tel que le fournisseur l'a écrit
+    /// (ordre des clés, espaces, nombres).
+    #[tokio::test]
+    async fn proxy_flux_sse_sans_jeton_est_relaye_a_l_identique() {
+        std::env::set_var("PRESIDIO_URL", "http://127.0.0.1:1");
+        let app = app(state(0));
+        let cle = compte(&app).await;
+        let flux = vec![
+            "event: debut\r\ndata: {\"z\": 1, \"a\": \"un [tableau de bord\", \"prix\": 1.50}\r\n\r\n".to_string(),
+            ": signal de vie\n\n".to_string(),
+            "data: {\"z\":2,\"a\":\"voir la note [A\"}\n\n".to_string(),
+            "data: {\"z\":3,\"fin\":true}\n\n".to_string(),
+            "data: [DONE]\n\n".to_string(),
+            "data: sans saut de ligne final [B".to_string(),
+        ];
+        let recu = flux_par_le_proxy(&app, &cle, flux.clone()).await;
+        assert_eq!(recu, flux.concat());
+    }
+
+    /// Le format d'Anthropic : une ligne `event:` devant chaque `data:`, le
+    /// texte sous `delta.text`, et des `ping` qui s'intercalent entre deux
+    /// deltas. Le jeton doit être recollé par-dessus le `ping`, et l'ordre des
+    /// événements rester celui du fournisseur.
+    #[tokio::test]
+    async fn proxy_flux_sse_recolle_un_jeton_par_dessus_un_ping() {
+        std::env::set_var("PRESIDIO_URL", "http://127.0.0.1:1");
+        let app = app(state(0));
+        let cle = compte(&app).await;
+        let (_, p) = call(
+            &app,
+            "POST",
+            "/v1/pseudonymize",
+            Some(("x-api-key", &cle)),
+            json!({"text": "Écrire à marie@exemple.fr"}),
+        )
+        .await;
+        assert_eq!(p["text"], "Écrire à [EMAIL_1]");
+
+        let bloc = |texte: &str| {
+            format!(
+                "event: content_block_delta\ndata: {}\n\n",
+                json!({"type": "content_block_delta", "index": 0,
+                       "delta": {"type": "text_delta", "text": texte}})
+            )
+        };
+        let recu = flux_par_le_proxy(
+            &app,
+            &cle,
+            vec![
+                bloc("Écrire à [EMAIL"),
+                "event: ping\ndata: {\"type\": \"ping\"}\n\n".to_string(),
+                bloc("_1] demain."),
+                "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n"
+                    .to_string(),
+            ],
+        )
+        .await;
+
+        let mut evenements = Vec::new();
+        let mut texte = String::new();
+        for ligne in recu.lines().filter(|l| !l.is_empty()) {
+            if let Some(nom) = ligne.strip_prefix("event: ") {
+                evenements.push(nom.to_string());
+            } else {
+                let charge = ligne.strip_prefix("data: ").expect(ligne);
+                let doc: Value = serde_json::from_str(charge).expect(ligne);
+                texte.push_str(doc["delta"]["text"].as_str().unwrap_or(""));
+            }
+        }
+        assert_eq!(texte, "Écrire à marie@exemple.fr demain.", "{recu:?}");
+        assert_eq!(
+            evenements,
+            ["content_block_delta", "ping", "content_block_delta", "content_block_stop"],
+            "{recu:?}"
+        );
+    }
+
+    /// Deux choix d'une même réponse s'écrivent au même chemin JSON et ne se
+    /// distinguent que par `index`. Le début de jeton de l'un ne doit jamais
+    /// être recollé au texte de l'autre.
+    #[tokio::test]
+    async fn proxy_flux_sse_ne_melange_pas_deux_choix() {
+        std::env::set_var("PRESIDIO_URL", "http://127.0.0.1:1");
+        let app = app(state(0));
+        let cle = compte(&app).await;
+        let (_, p) = call(
+            &app,
+            "POST",
+            "/v1/pseudonymize",
+            Some(("x-api-key", &cle)),
+            json!({"text": "Écrire à marie@exemple.fr"}),
+        )
+        .await;
+        assert_eq!(p["text"], "Écrire à [EMAIL_1]");
+
+        let choix = |index: u64, contenu: &str| {
+            format!(
+                "data: {}\n\n",
+                json!({"choices": [{"index": index, "delta": {"content": contenu}}]})
+            )
+        };
+        let par_choix = |recu: &str| {
+            let mut textes = [String::new(), String::new()];
+            for ligne in recu.lines().filter(|l| !l.is_empty()) {
+                let doc: Value =
+                    serde_json::from_str(ligne.strip_prefix("data: ").expect(ligne)).expect(ligne);
+                let choix = &doc["choices"][0];
+                textes[choix["index"].as_u64().unwrap() as usize]
+                    .push_str(choix["delta"]["content"].as_str().unwrap());
+            }
+            textes
+        };
+
+        // Entrelacés : le jeton du choix 0 est recollé par-dessus le choix 1.
+        let recu = flux_par_le_proxy(
+            &app,
+            &cle,
+            vec![choix(0, "A [EMAIL"), choix(1, "B"), choix(0, "_1].")],
+        )
+        .await;
+        assert_eq!(par_choix(&recu), ["A marie@exemple.fr.", "B"], "{recu:?}");
+
+        // Une suite qui arrive dans l'autre choix n'en est pas une.
+        let recu = flux_par_le_proxy(
+            &app,
+            &cle,
+            vec![choix(0, "A [EMAIL"), choix(1, "_1] B"), choix(1, "C")],
+        )
+        .await;
+        assert_eq!(par_choix(&recu), ["A [EMAIL", "_1] BC"], "{recu:?}");
+    }
+
+    /// La découpe réseau ne suit ni les lignes ni les caractères : une ligne
+    /// `data:` coupée n'importe où, jusqu'au milieu d'un caractère accentué,
+    /// doit être restituée comme si elle était arrivée entière.
+    #[tokio::test]
+    async fn proxy_flux_sse_recolle_une_ligne_coupee_par_le_reseau() {
+        std::env::set_var("PRESIDIO_URL", "http://127.0.0.1:1");
+        let app = app(state(0));
+        let cle = compte(&app).await;
+        let (_, p) = call(
+            &app,
+            "POST",
+            "/v1/pseudonymize",
+            Some(("x-api-key", &cle)),
+            json!({"text": "Écrire à marie@exemple.fr"}),
+        )
+        .await;
+        assert_eq!(p["text"], "Écrire à [EMAIL_1]");
+
+        let flux = format!("{}{}data: [DONE]\n\n", delta("Écrire à [EMA"), delta("IL_1] dès l'été."));
+        for taille in [1, 2, 3, 7, 50] {
+            let morceaux = flux.as_bytes().chunks(taille).map(<[u8]>::to_vec).collect();
+            let recu = flux_d_octets_par_le_proxy(&app, &cle, morceaux).await;
+            assert_eq!(
+                texte_des_deltas(&recu),
+                "Écrire à marie@exemple.fr dès l'été.",
+                "morceaux de {taille} octets : {recu:?}"
+            );
+        }
+    }
+
+    /// Un flux en texte libre (pas de JSON) : la valeur sur deux lignes part
+    /// en deux lignes `data:`, que le lecteur SSE recolle, au lieu de finir
+    /// l'événement au milieu de l'adresse.
+    #[tokio::test]
+    async fn proxy_flux_sse_en_texte_libre_garde_la_valeur_dans_l_evenement() {
+        std::env::set_var("PRESIDIO_URL", "http://127.0.0.1:1");
+        let app = app(state(0));
+        let cle = compte(&app).await;
+        let (_, p) = call(
+            &app,
+            "POST",
+            "/v1/pseudonymize",
+            Some(("x-api-key", &cle)),
+            json!({"text": "Livrer au 12 rue des Lilas\n75011 Paris Cedex"}),
+        )
+        .await;
+        assert_eq!(p["text"], "Livrer au [ADDRESS_1]");
+
+        let recu = flux_par_le_proxy(
+            &app,
+            &cle,
+            vec!["data: Adresse : [ADDRESS_1]\n\ndata: fin\n\n".to_string()],
+        )
+        .await;
+        assert_eq!(
+            recu,
+            "data: Adresse : 12 rue des Lilas\ndata: 75011 Paris Cedex\n\ndata: fin\n\n"
+        );
+    }
+
+    /// Une ligne qui ne finit pas n'est pas gardée en mémoire indéfiniment :
+    /// passé le plafond, elle est relayée au fil de l'eau, et ses jetons sont
+    /// tout de même restitués.
+    #[tokio::test]
+    async fn proxy_flux_sse_relaie_une_ligne_geante_sans_la_stocker() {
+        std::env::set_var("PRESIDIO_URL", "http://127.0.0.1:1");
+        let app = app(state(0));
+        let cle = compte(&app).await;
+        let (_, p) = call(
+            &app,
+            "POST",
+            "/v1/pseudonymize",
+            Some(("x-api-key", &cle)),
+            json!({"text": "Écrire à marie@exemple.fr"}),
+        )
+        .await;
+        assert_eq!(p["text"], "Écrire à [EMAIL_1]");
+
+        let remplissage = "x".repeat(proxy::MAX_LIGNE_FLUX + 1024);
+        let flux = format!("data: {remplissage} [EMAIL_1] fin\n\ndata: {}\n\n", "[EMAIL_1]");
+        let morceaux = flux.as_bytes().chunks(1 << 20).map(<[u8]>::to_vec).collect();
+        let recu = flux_d_octets_par_le_proxy(&app, &cle, morceaux).await;
+        assert_eq!(recu.len(), flux.len() + 2 * ("marie@exemple.fr".len() - "[EMAIL_1]".len()));
+        assert!(
+            recu.ends_with(" marie@exemple.fr fin\n\ndata: marie@exemple.fr\n\n"),
+            "fin du flux : {:?}",
+            &recu[recu.len() - 80..]
+        );
+    }
+
     /// Les deux refus qui protègent la promesse : une cible non autorisée (le
     /// proxy n'est pas un relais ouvert) et un corps non inspectable (plutôt
     /// refuser que relayer en clair).
