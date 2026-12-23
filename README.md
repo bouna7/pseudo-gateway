@@ -241,6 +241,21 @@ Ce qu'il faut savoir avant de s'en servir :
   application ; si cette garantie compte, appelez `/v1/pseudonymize` avec
   `custom_terms`.
 
+Deux scripts essaient le proxy pour de vrai, sur des données inventées. Le
+premier ne sort pas de la machine : il lance le binaire donné devant un faux
+fournisseur et compare ce que celui-ci a lu à ce qui en revient (Presidio doit
+tourner). Le second vise une passerelle déployée et le vrai OpenAI : cinq
+requêtes facturées à votre compte, et des jetons fictifs qui restent dans
+l'espace `essai-proxy` (`PGW_TENANT` pour en changer).
+
+```bash
+cargo build --locked --target-dir target/verif
+python essais/proxy/local.py target/verif/debug/pseudo-gateway
+
+PGW_URL=https://votre-passerelle PGW_KEY=pgw_votre_cle OPENAI_API_KEY=sk-votre_cle \
+  python essais/proxy/reel.py
+```
+
 ## Données détectées automatiquement
 
 Deux niveaux de détection :
