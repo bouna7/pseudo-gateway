@@ -29,6 +29,44 @@ pub struct CustomTerm {
     pub value: String,
 }
 
+/// Les types que la détection automatique sait produire.
+pub const TYPES_DETECTES: &[&str] = &[
+    "PERSON", "ORG", "LOC", "ADDRESS", "EMAIL", "PHONE", "IBAN", "CARD", "NIR",
+];
+
+/// Les types que l'appelant demande de **laisser en clair**.
+///
+/// L'option se dit dans ce sens, et non « ne masquer que… », pour que l'oubli
+/// reste du bon côté : sans elle tout est masqué, et un type ajouté plus tard à
+/// la détection le sera aussi chez ceux qui l'emploient déjà.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TypesEnClair(Vec<&'static str>);
+
+impl TypesEnClair {
+    /// Lit les noms fournis par l'appelant, sans tenir compte de la casse ; un
+    /// nom vide est ignoré. Un nom inconnu est refusé : ignoré, il laisserait
+    /// croire à l'appelant que son choix est appliqué.
+    pub fn lire<'a>(noms: impl IntoIterator<Item = &'a str>) -> Result<Self, String> {
+        let mut types = Vec::new();
+        for nom in noms.into_iter().map(str::trim).filter(|n| !n.is_empty()) {
+            match TYPES_DETECTES.iter().find(|t| t.eq_ignore_ascii_case(nom)) {
+                Some(t) => types.push(*t),
+                None => {
+                    return Err(format!(
+                        "type « {nom} » inconnu. Types possibles : {}.",
+                        TYPES_DETECTES.join(", ")
+                    ))
+                }
+            }
+        }
+        Ok(TypesEnClair(types))
+    }
+
+    pub fn contient(&self, typ: &str) -> bool {
+        self.0.contains(&typ)
+    }
+}
+
 /// Une espace, insécables comprises (un PDF en produit volontiers).
 const BLANC: &str = r"[ \t\u{a0}\u{202f}]";
 
@@ -705,11 +743,29 @@ impl Vault {
 
     /// Remplace les données sensibles par des jetons. Renvoie le texte « propre »
     /// (envoyable au LLM) et la liste des jetons créés/utilisés.
+    #[cfg(test)]
     pub async fn pseudonymize(
         &self,
         tenant: &str,
         text: &str,
         custom: &[CustomTerm],
+    ) -> Result<(String, Vec<String>), VaultError> {
+        self.pseudonymize_sauf(tenant, text, custom, &TypesEnClair::default()).await
+    }
+
+    /// Remplace les données sensibles par des jetons, en laissant lisibles les
+    /// formats stricts et les adresses dont le type est dans `en_clair`.
+    /// Renvoie le texte « propre » (envoyable au LLM) et ses jetons.
+    ///
+    /// Les termes de `custom` sont **toujours** masqués, quel que soit leur
+    /// type : l'appelant les a nommés un par un. Ceux du NER sont triés avant,
+    /// par `ner::enrichir`.
+    pub async fn pseudonymize_sauf(
+        &self,
+        tenant: &str,
+        text: &str,
+        custom: &[CustomTerm],
+        en_clair: &TypesEnClair,
     ) -> Result<(String, Vec<String>), VaultError> {
         // 0) Plages déjà jetonnées. Un texte peut légitimement contenir des
         //    jetons : l'historique d'une conversation, un document réindexé.
@@ -766,6 +822,20 @@ impl Vault {
         // 1 ter) On écarte tout ce qui tombe dans un jeton déjà présent, avant
         //    la résolution des chevauchements : un jeton n'est pas une donnée.
         hits.retain(|h| !protegees.iter().any(|(s, e)| h.start < *e && *s < h.end));
+
+        //    Puis ce que l'appelant laisse en clair. Un format strict plus court
+        //    qui le chevauche part avec lui : dans un IBAN laissé lisible, seize
+        //    chiffres ne sont pas une carte. Les termes et les noms détectés,
+        //    eux, restent masqués, même au milieu d'une adresse laissée lisible.
+        let (laisses, mut hits): (Vec<Hit>, Vec<Hit>) = hits
+            .into_iter()
+            .partition(|h| h.strict && en_clair.contient(&h.typ));
+        hits.retain(|h| {
+            !h.strict
+                || !laisses.iter().any(|l| {
+                    h.start < l.end && l.start < h.end && h.end - h.start < l.end - l.start
+                })
+        });
 
         // 1 ter bis) Le code postal qui précède un lieu lui est rattaché : il
         //    restait en clair devant la commune.
@@ -1233,6 +1303,58 @@ mod tests {
         let (b, _) = v.pseudonymize("t1", "tel 06 11 81 18 14", &[]).await.unwrap();
         assert!(a.contains("[PHONE_1]"), "{a}");
         assert!(b.contains("[PHONE_1]"), "{b}");
+    }
+
+    async fn sauf(texte: &str, termes: &[CustomTerm], types: &[&str]) -> String {
+        let en_clair = TypesEnClair::lire(types.iter().copied()).unwrap();
+        vault().pseudonymize_sauf("t1", texte, termes, &en_clair).await.unwrap().0
+    }
+
+    #[tokio::test]
+    async fn un_type_laisse_en_clair_n_en_demasque_aucun_autre() {
+        let texte = "a@b.co, 06 12 34 56 78, 2 85 07 75 123 456 78";
+        assert_eq!(sauf(texte, &[], &[]).await, "[EMAIL_1], [PHONE_1], [NIR_1]");
+        assert_eq!(
+            sauf(texte, &[], &["phone"]).await,
+            "[EMAIL_1], 06 12 34 56 78, [NIR_1]"
+        );
+    }
+
+    /// Seize chiffres d'un IBAN ont la forme d'une carte : l'IBAN laissé
+    /// lisible doit l'être en entier, et une vraie carte à côté rester masquée.
+    #[tokio::test]
+    async fn un_iban_laisse_en_clair_n_est_pas_pris_pour_une_carte() {
+        assert_eq!(
+            sauf(
+                "IBAN FR76 3000 6000 0112 3456 7890 189, carte 4111 1111 1111 1111",
+                &[],
+                &["IBAN"]
+            )
+            .await,
+            "IBAN FR76 3000 6000 0112 3456 7890 189, carte [CARD_1]"
+        );
+    }
+
+    /// Un terme nommé par l'appelant est masqué quel que soit son type, y
+    /// compris au milieu d'une adresse qu'il laisse lisible.
+    #[tokio::test]
+    async fn un_terme_fourni_reste_masque_dans_une_adresse_laissee_en_clair() {
+        let terme = |typ: &str, value: &str| CustomTerm {
+            typ: typ.into(),
+            value: value.into(),
+        };
+        let texte = "Au 12 rue des Lilas, 69003 Lyon";
+        assert_eq!(sauf(texte, &[], &["ADDRESS"]).await, texte);
+        let masque = sauf(texte, &[terme("LOC", "Lyon")], &["ADDRESS", "LOC"]).await;
+        assert!(!masque.contains("Lyon"), "{masque}");
+        assert!(masque.contains("12 rue des Lilas"), "{masque}");
+    }
+
+    #[test]
+    fn un_type_inconnu_est_refuse_avec_la_liste_des_types() {
+        let e = TypesEnClair::lire(["LOC", "VILLE"]).unwrap_err();
+        assert!(e.contains("VILLE") && e.contains("PERSON"), "{e}");
+        assert_eq!(TypesEnClair::lire(["", " "]).unwrap(), TypesEnClair::default());
     }
 
     /// Le cas du 13/12/2026 : la même adresse en fin de phrase et en milieu de

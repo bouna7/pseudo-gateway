@@ -7,7 +7,7 @@ use crate::error::AppError;
 use crate::extract::ApiJson;
 use crate::ner;
 use crate::normalize;
-use crate::pseudonymize::{self, CustomTerm};
+use crate::pseudonymize::{self, CustomTerm, TypesEnClair};
 use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Html;
@@ -65,6 +65,16 @@ pub struct PseudoReq {
     /// Termes que la détection automatique ne connaît pas.
     #[serde(default)]
     pub custom_terms: Vec<CustomTermDto>,
+    /// Types à **laisser en clair**, parmi PERSON, ORG, LOC, ADDRESS, EMAIL,
+    /// PHONE, IBAN, CARD et NIR. Absent ou vide : tout ce qui est détecté est
+    /// masqué.
+    ///
+    /// Plus on masque, moins le modèle a d'éléments pour analyser le texte ;
+    /// mais ce qui est listé ici lui est envoyé tel quel. Une valeur de
+    /// `custom_terms` reste masquée, quel que soit son type.
+    #[serde(default)]
+    #[schema(example = json!(["LOC", "ORG"]))]
+    pub unmasked_types: Vec<String>,
     /// Espace de jetons (cloisonnement par client / document). Pour une clé de
     /// compte : 1 à 64 caractères parmi `[A-Za-z0-9._-]`.
     #[serde(default)]
@@ -182,15 +192,20 @@ pub async fn pseudonymize(
     ApiJson(req): ApiJson<PseudoReq>,
 ) -> Result<Json<PseudoResp>, AppError> {
     let tenant = principal.tenant(req.tenant_id.as_deref())?;
+    let en_clair = TypesEnClair::lire(req.unmasked_types.iter().map(String::as_str))
+        .map_err(|e| AppError::BadRequest(format!("unmasked_types : {e}")))?;
 
     // 1) Termes fournis manuellement par l'appelant.
     let mut terms = termes_fournis(req.custom_terms)?;
 
     // 2) Détection automatique (NER) via Presidio, best effort.
-    ner::enrichir(&req.text, &mut terms).await;
+    ner::enrichir(&req.text, &mut terms, &en_clair).await;
 
     // 3) Jetonnage + chiffrement (la synchronisation vit dans le store).
-    let (text, tokens) = st.vault.pseudonymize(&tenant, &req.text, &terms).await?;
+    let (text, tokens) = st
+        .vault
+        .pseudonymize_sauf(&tenant, &req.text, &terms, &en_clair)
+        .await?;
     let deja = pseudonymize::jetons_presents(&req.text);
     tracing::info!(
         %tenant,
@@ -393,6 +408,11 @@ curl -X POST https://exemple/v1/pseudonymize \
 Sont détectés automatiquement : e-mails, téléphones, IBAN, cartes bancaires,
 adresses postales, ainsi que noms, villes et organisations. Un terme que la
 détection ignore peut être fourni dans `custom_terms`.
+
+Pour laisser certaines informations lisibles, donnez leurs types dans
+`unmasked_types`, par exemple `["LOC", "ORG"]`. **Plus vous masquez, moins le
+modèle a d'éléments pour analyser vos données ; mais tout ce que vous laissez en
+clair lui est envoyé tel quel.**
 
 ## Sans écrire de code : le proxy de filtrage
 

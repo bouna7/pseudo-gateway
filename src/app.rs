@@ -151,6 +151,7 @@ fn cors_layer(origins: &[String]) -> CorsLayer {
             HeaderName::from_static("x-api-key"),
             HeaderName::from_static("x-admin-key"),
             HeaderName::from_static("x-tenant-id"),
+            HeaderName::from_static("x-unmasked-types"),
         ])
         .expose_headers([header::RETRY_AFTER])
         .max_age(Duration::from_secs(3600));
@@ -481,6 +482,61 @@ mod tests {
         assert!(e["message"].as_str().unwrap().contains("custom_terms"));
     }
 
+    /// Le choix de l'appelant vaut pour les formats stricts comme pour les
+    /// noms détectés (ici une société, reconnue sans Presidio), jamais pour un
+    /// terme qu'il a nommé ; un type mal écrit est refusé.
+    #[tokio::test]
+    async fn l_appelant_choisit_les_types_laisses_en_clair() {
+        std::env::set_var("PRESIDIO_URL", "http://127.0.0.1:1"); // NER indisponible → regex
+        let app = app(state(0));
+        let cle = Some(("x-api-key", "interne"));
+        let texte = "Atelier Morel SAS, projet Brightwood, marie@exemple.fr";
+        let masquer = |types: Value| {
+            call(
+                &app,
+                "POST",
+                "/v1/pseudonymize",
+                cle,
+                json!({
+                    "text": texte,
+                    "tenant_id": "choix",
+                    "custom_terms": [{"type": "ORG", "value": "Brightwood"}],
+                    "unmasked_types": types
+                }),
+            )
+        };
+        let (s, p) = masquer(json!(["ORG"])).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(p["text"], "Atelier Morel SAS, projet [ORG_1], [EMAIL_1]");
+
+        let (_, p) = masquer(json!([])).await;
+        assert!(!p["text"].as_str().unwrap().contains("Morel"), "{p}");
+
+        let (s, e) = masquer(json!(["SOCIETE"])).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        assert!(e["message"].as_str().unwrap().contains("unmasked_types"));
+    }
+
+    /// Même choix par le proxy, dans un texte comme dans un JSON imbriqué.
+    #[tokio::test]
+    async fn proxy_laisse_en_clair_les_types_demandes() {
+        let vu = corps_relaye_sauf(
+            state(0),
+            "v1/chat/completions",
+            json!({"messages": [
+                {"role": "user", "content": "marie@exemple.fr, 06 12 34 56 78"},
+                {"role": "tool", "content": r#"{"tel": "06 12 34 56 78", "carte": 4111111111111111}"#}
+            ]}),
+            "phone, card",
+        )
+        .await;
+        assert_eq!(vu["messages"][1]["content"], "[EMAIL_1], 06 12 34 56 78");
+        assert_eq!(
+            vu["messages"][2]["content"],
+            r#"{"tel": "06 12 34 56 78", "carte": 4111111111111111}"#
+        );
+    }
+
     /// La clé que `gen-keys` écrit dans `.env` porte le préfixe des clés de
     /// compte. Elle doit rester la clé interne : comparée avant toute recherche
     /// de compte, elle ouvre l'API sans qu'aucun compte n'existe.
@@ -662,12 +718,18 @@ mod tests {
     /// Relaie `corps` vers une fausse API de conversation et renvoie ce que
     /// celle-ci a reçu.
     async fn corps_relaye(st: AppState, chemin: &str, corps: Value) -> Value {
+        corps_relaye_sauf(st, chemin, corps, "").await
+    }
+
+    /// Comme [`corps_relaye`], avec un en-tête `X-Unmasked-Types`.
+    async fn corps_relaye_sauf(st: AppState, chemin: &str, corps: Value, types: &str) -> Value {
         std::env::set_var("PRESIDIO_URL", "http://127.0.0.1:1"); // NER indisponible → regex
         let vu = Arc::new(std::sync::Mutex::new(None::<String>));
         let note = vu.clone();
-        let port = cible(Router::new().fallback(move |recu: String| {
+        let port = cible(Router::new().fallback(move |entetes: axum::http::HeaderMap, recu: String| {
             let note = note.clone();
             async move {
+                assert!(entetes.get("x-unmasked-types").is_none(), "en-tête relayé");
                 *note.lock().unwrap() = Some(recu);
                 Json(json!({"ok": true}))
             }
@@ -680,6 +742,7 @@ mod tests {
             .uri(format!("/proxy/127.0.0.1:{port}/{chemin}"))
             .header("content-type", "application/json")
             .header("x-api-key", &cle)
+            .header("x-unmasked-types", types)
             .body(Body::from(corps.to_string()))
             .unwrap();
         let reponse = app.clone().oneshot(requete).await.unwrap();

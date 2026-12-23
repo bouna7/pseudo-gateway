@@ -77,16 +77,26 @@ class PseudoGateway:
         self.max_retries = max_retries
 
     def pseudonymize(
-        self, text: str, custom_terms: list[tuple[str, str]] | None = None
+        self,
+        text: str,
+        custom_terms: list[tuple[str, str]] | None = None,
+        *,
+        unmasked_types: list[str] | None = None,
     ) -> Pseudonymized:
         """Remplace les données sensibles par des jetons réversibles.
 
         `custom_terms` ajoute des termes que la détection automatique ignore,
         sous la forme `[("ORG", "JohnTech")]` — utile pour les noms de société.
+
+        `unmasked_types` laisse en clair les types choisis, par exemple
+        `["LOC", "ORG"]`. Plus on masque, moins le modèle a d'éléments pour
+        analyser le texte ; mais ce qui est listé lui est envoyé tel quel.
         """
         payload: dict = {"text": text}
         if custom_terms:
             payload["custom_terms"] = [{"type": t, "value": v} for t, v in custom_terms]
+        if unmasked_types:
+            payload["unmasked_types"] = unmasked_types
         data = self._post("/v1/pseudonymize", payload)
         return Pseudonymized(text=data["text"], tokens=data.get("tokens", []))
 

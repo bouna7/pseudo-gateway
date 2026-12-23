@@ -27,7 +27,7 @@ use crate::app::AppState;
 use crate::auth::Principal;
 use crate::error::{AppError, VaultError};
 use crate::ner;
-use crate::pseudonymize::{self, CustomTerm};
+use crate::pseudonymize::{self, CustomTerm, TypesEnClair};
 use axum::body::{Body, Bytes};
 use axum::extract::{Path, RawQuery, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
@@ -249,7 +249,7 @@ const SUFFIXES_TECHNIQUES: &[&str] = &[
 
 /// En-têtes jamais relayés vers l'API cible.
 ///
-/// `x-api-key` et `x-tenant-id` nous appartiennent — relayer la clé de la
+/// `x-api-key`, `x-tenant-id` et `x-unmasked-types` nous appartiennent — relayer la clé de la
 /// passerelle à un tiers serait une fuite. `accept-encoding` est retiré pour
 /// obtenir une réponse non compressée, seule forme dans laquelle on peut
 /// restituer les valeurs. Les autres sont les en-têtes « saut par saut », qui
@@ -258,6 +258,7 @@ const EN_TETES_NON_RELAYES: &[&str] = &[
     "host",
     "x-api-key",
     "x-tenant-id",
+    "x-unmasked-types",
     "content-length",
     "accept-encoding",
     "connection",
@@ -599,7 +600,12 @@ fn chaines_litterales(json: &str) -> Vec<(usize, usize)> {
 /// est reconnu par les formats stricts ; son jeton prend alors la place du
 /// nombre **entre guillemets**, sans quoi `"carte": [CARD_1]` ne serait plus
 /// du JSON.
-async fn masquer_hors_chaines(st: &AppState, tenant: &str, texte: &str) -> Result<String, AppError> {
+async fn masquer_hors_chaines(
+    st: &AppState,
+    tenant: &str,
+    texte: &str,
+    en_clair: &TypesEnClair,
+) -> Result<String, AppError> {
     static NOMBRE: Lazy<regex::Regex> = Lazy::new(|| {
         regex::Regex::new(r"-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?").expect("regex valide")
     });
@@ -610,7 +616,10 @@ async fn masquer_hors_chaines(st: &AppState, tenant: &str, texte: &str) -> Resul
         if nombre.as_str().len() < 8 {
             continue;
         }
-        let (masque, _) = st.vault.pseudonymize(tenant, nombre.as_str(), &[]).await?;
+        let (masque, _) = st
+            .vault
+            .pseudonymize_sauf(tenant, nombre.as_str(), &[], en_clair)
+            .await?;
         if masque != nombre.as_str() {
             rendu.push_str(&texte[dernier..nombre.start()]);
             rendu.push_str(&Value::String(masque).to_string());
@@ -642,15 +651,16 @@ fn masquer_champ<'a>(
     st: &'a AppState,
     tenant: &'a str,
     texte: &'a str,
+    en_clair: &'a TypesEnClair,
     niveau: usize,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, AppError>> + Send + 'a>> {
     Box::pin(async move {
         if niveau >= MAX_IMBRICATION || !est_un_document_json(texte) {
-            return masquer_texte(st, tenant, texte).await;
+            return masquer_texte(st, tenant, texte, en_clair).await;
         }
         let litteraux = chaines_litterales(texte);
         if litteraux.len() > MAX_CHAINES {
-            return masquer_texte(st, tenant, texte).await;
+            return masquer_texte(st, tenant, texte, en_clair).await;
         }
         // Même règle que pour le document principal : ni le vide ni une image
         // encodée ne sont du texte.
@@ -678,7 +688,7 @@ fn masquer_champ<'a>(
         }
         lu.push_str(&texte[dernier..]);
         let mut trouves: Vec<CustomTerm> = Vec::new();
-        ner::enrichir(&lu, &mut trouves).await;
+        ner::enrichir(&lu, &mut trouves, en_clair).await;
         // Un nom relevé à cheval sur deux chaînes n'existe dans aucune : on en
         // garde les morceaux, de part et d'autre des guillemets, qui s'y
         // trouvent.
@@ -706,7 +716,7 @@ fn masquer_champ<'a>(
         let mut rendu = String::with_capacity(texte.len());
         let mut dernier = 0;
         for ((debut, fin), valeur) in litteraux.into_iter().zip(valeurs) {
-            rendu.push_str(&masquer_hors_chaines(st, tenant, &texte[dernier..debut]).await?);
+            rendu.push_str(&masquer_hors_chaines(st, tenant, &texte[dernier..debut], en_clair).await?);
             dernier = fin;
             let ecrit = &texte[debut..fin];
             let Some(valeur) = valeur else {
@@ -714,9 +724,9 @@ fn masquer_champ<'a>(
                 continue;
             };
             let masque = if imbrique(&valeur) {
-                masquer_champ(st, tenant, &valeur, niveau + 1).await?
+                masquer_champ(st, tenant, &valeur, en_clair, niveau + 1).await?
             } else {
-                st.vault.pseudonymize(tenant, &valeur, &termes).await?.0
+                st.vault.pseudonymize_sauf(tenant, &valeur, &termes, en_clair).await?.0
             };
             if masque == valeur {
                 rendu.push_str(ecrit);
@@ -724,7 +734,7 @@ fn masquer_champ<'a>(
                 rendu.push_str(&Value::String(masque).to_string());
             }
         }
-        rendu.push_str(&masquer_hors_chaines(st, tenant, &texte[dernier..]).await?);
+        rendu.push_str(&masquer_hors_chaines(st, tenant, &texte[dernier..], en_clair).await?);
         Ok(rendu)
     })
 }
@@ -807,10 +817,15 @@ fn porte_du_json(document: &Value, chemin: &[Clef], texte: &str) -> bool {
 }
 
 /// Masque un texte libre : détecteurs stricts (regex) + NER, puis jetonnage.
-async fn masquer_texte(st: &AppState, tenant: &str, texte: &str) -> Result<String, AppError> {
+async fn masquer_texte(
+    st: &AppState,
+    tenant: &str,
+    texte: &str,
+    en_clair: &TypesEnClair,
+) -> Result<String, AppError> {
     let mut terms: Vec<CustomTerm> = Vec::new();
-    ner::enrichir(texte, &mut terms).await;
-    let (masque, _) = st.vault.pseudonymize(tenant, texte, &terms).await?;
+    ner::enrichir(texte, &mut terms, en_clair).await;
+    let (masque, _) = st.vault.pseudonymize_sauf(tenant, texte, &terms, en_clair).await?;
     Ok(masque)
 }
 
@@ -835,6 +850,7 @@ async fn masquer_corps(
     content_type: &str,
     chemin: &str,
     corps: &Bytes,
+    en_clair: &TypesEnClair,
 ) -> Result<Bytes, AppError> {
     if corps.is_empty() {
         return Ok(corps.clone());
@@ -858,7 +874,7 @@ async fn masquer_corps(
         .map_err(|_| AppError::BadRequest("corps annoncé en texte mais non UTF-8".into()))?;
 
     if !json {
-        return Ok(Bytes::from(masquer_texte(st, tenant, texte).await?));
+        return Ok(Bytes::from(masquer_texte(st, tenant, texte, en_clair).await?));
     }
 
     let mut document: Value = serde_json::from_str(texte).map_err(|e| {
@@ -875,7 +891,7 @@ async fn masquer_corps(
     }
     let mut jetons = false;
     for (emplacement, texte) in chaines {
-        let masque = masquer_champ(st, tenant, &texte, 0).await?;
+        let masque = masquer_champ(st, tenant, &texte, en_clair, 0).await?;
         jetons = jetons || pseudonymize::contient_un_jeton(&masque);
         if masque != texte {
             remplacer(&mut document, &emplacement, masque);
@@ -1421,12 +1437,23 @@ pub async fn relayer(
             .filter(|t| !t.is_empty()),
     )?;
 
+    // L'en-tête peut être répété ; illisible, il est refusé plutôt qu'ignoré.
+    let mut types = Vec::new();
+    for valeur in headers.get_all("x-unmasked-types") {
+        let valeur = valeur.to_str().map_err(|_| {
+            AppError::BadRequest("X-Unmasked-Types : caractères non lisibles".into())
+        })?;
+        types.extend(valeur.split(','));
+    }
+    let en_clair = TypesEnClair::lire(types)
+        .map_err(|e| AppError::BadRequest(format!("X-Unmasked-Types : {e}")))?;
+
     let content_type = headers
         .get(axum::http::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string();
-    let corps_masque = masquer_corps(&st, &tenant, &content_type, chemin, &corps).await?;
+    let corps_masque = masquer_corps(&st, &tenant, &content_type, chemin, &corps, &en_clair).await?;
 
     let mut relayees = HeaderMap::new();
     for (nom, valeur) in headers.iter() {
@@ -1526,7 +1553,8 @@ pub async fn mode_emploi(
                 "en_tetes": {
                     "X-Api-Key": "pgw_… (clé de cette passerelle)",
                     "Authorization": "Bearer sk-… (clé de votre fournisseur, relayée telle quelle)",
-                    "X-Tenant-Id": "optionnel : cloisonne les jetons par dossier"
+                    "X-Tenant-Id": "optionnel : cloisonne les jetons par dossier",
+                    "X-Unmasked-Types": "optionnel : types laissés en clair, ex. LOC,ORG"
                 }
             },
             "hotes_autorises": hotes,

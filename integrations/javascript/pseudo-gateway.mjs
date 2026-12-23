@@ -68,11 +68,16 @@ export class PseudoGateway {
    * @param {string} text
    * @param {{type: string, value: string}[]} [customTerms] termes que la détection
    *   automatique ignore, par exemple `[{ type: 'PROJET', value: 'Horizon' }]`
+   * @param {{unmaskedTypes?: string[]}} [options] `unmaskedTypes` laisse en clair
+   *   les types choisis, par exemple `['LOC', 'ORG']`. Plus on masque, moins le
+   *   modèle a d'éléments pour analyser le texte ; mais ce qui est listé lui est
+   *   envoyé tel quel.
    * @returns {Promise<{text: string, tokens: string[], bracketed: string[]}>}
    */
-  async pseudonymize(text, customTerms = []) {
+  async pseudonymize(text, customTerms = [], { unmaskedTypes = [] } = {}) {
     const payload = { text };
     if (customTerms.length > 0) payload.custom_terms = customTerms;
+    if (unmaskedTypes.length > 0) payload.unmasked_types = unmaskedTypes;
     const data = await this.#post('/v1/pseudonymize', payload);
     const tokens = data.tokens ?? [];
     return { text: data.text, tokens, bracketed: tokens.map((t) => `[${t}]`) };

@@ -399,7 +399,20 @@ fn rogner(
 /// capitales — sa version adoucie, pour les noms que le modèle rate autrement
 /// (cf. [`adoucir_majuscules`]). Les valeurs trouvées deux fois ne posent pas de
 /// problème : la résolution de chevauchement du coffre écarte les doublons.
-pub async fn enrichir(text: &str, terms: &mut Vec<crate::pseudonymize::CustomTerm>) {
+///
+/// Ce qui est d'un type laissé `en_clair` n'est pas ajouté ; les termes déjà
+/// présents dans `terms` ne sont jamais retirés.
+pub async fn enrichir(
+    text: &str,
+    terms: &mut Vec<crate::pseudonymize::CustomTerm>,
+    en_clair: &crate::pseudonymize::TypesEnClair,
+) {
+    let mut trouves = Vec::new();
+    detecter(text, &mut trouves).await;
+    terms.extend(trouves.into_iter().filter(|t| !en_clair.contient(&t.typ)));
+}
+
+async fn detecter(text: &str, terms: &mut Vec<crate::pseudonymize::CustomTerm>) {
     // Sans le modèle : elles restent masquées quand Presidio est indisponible.
     for (typ, value) in societes(text) {
         terms.push(crate::pseudonymize::CustomTerm { typ, value });

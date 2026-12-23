@@ -136,6 +136,7 @@ PGW_URL=https://votre-passerelle PGW_KEY=pgw_votre_cle OPENAI_API_KEY=sk-votre_c
 |---|---|---|
 | `text` | string | Texte à protéger |
 | `custom_terms` | array (optionnel) | Termes nommés que la regex ne détecte pas : `{ "type": "PERSON", "value": "Marie Dupont" }` |
+| `unmasked_types` | array (optionnel) | Types à laisser en clair, ex. `["LOC", "ORG"]` : voir [Choisir ce qui est masqué](#choisir-ce-qui-est-masqué) |
 
 Renvoie `{ "text": "...jetons...", "tokens": [...] }`.
 
@@ -183,6 +184,7 @@ Le partage des deux en-têtes est le point à retenir :
 | `X-Api-Key` | clé de cette passerelle (`pgw_…`) | consommée ici, **jamais relayée** |
 | `Authorization` | clé de votre fournisseur (`sk-…`) | relayée telle quelle, jamais lue |
 | `X-Tenant-Id` | *(optionnel)* cloisonne les jetons par dossier | consommé ici |
+| `X-Unmasked-Types` | *(optionnel)* [types laissés en clair](#choisir-ce-qui-est-masqué), ex. `LOC,ORG` | consommé ici |
 
 Exemple complet, avec `curl` :
 
@@ -356,6 +358,40 @@ Avec Presidio actif, les `custom_terms` deviennent **optionnels** : plus besoin 
 lister les noms à la main. Variables d'environnement : `PRESIDIO_URL`
 (défaut `http://127.0.0.1:5002`), `PRESIDIO_LANG` (défaut `en` ; `fr` requiert
 le modèle français, voir `integrations/ner/`).
+
+### Choisir ce qui est masqué
+
+> **Plus vous masquez, moins le modèle a d'éléments pour analyser vos données.
+> Mais tout ce que vous laissez en clair lui est envoyé tel quel.**
+
+Sans réglage, tout ce qui est détecté est masqué. Pour laisser certaines
+informations lisibles, donnez leurs types dans `unmasked_types`, ou dans
+l'en-tête `X-Unmasked-Types` par le proxy :
+
+```json
+{"text": "Marie Dupont, de Lyon, a signé.", "unmasked_types": ["LOC"]}
+```
+
+donne `[PERSON_1], de Lyon, a signé.`
+
+| Type | Ce qu'il couvre |
+|---|---|
+| `PERSON` | noms de personnes |
+| `ORG` | sociétés et organisations |
+| `LOC` | villes et lieux |
+| `ADDRESS` | adresses postales |
+| `EMAIL`, `PHONE` | e-mails, téléphones |
+| `IBAN`, `CARD` | comptes et cartes bancaires |
+| `NIR` | numéros de sécurité sociale |
+
+- **Un type inconnu est refusé** (`400`) : une faute de frappe ne passe pas
+  inaperçue.
+- **Pour laisser une adresse entière lisible**, donnez `ADDRESS` et `LOC` :
+  avec `ADDRESS` seul, la rue et la ville peuvent rester masquées comme lieux.
+- **Vos `custom_terms` restent masqués**, même si leur type est dans la liste.
+- **La détection se trompe parfois de type.** Un nom de personne pris pour un
+  lieu part en clair si vous laissez `LOC` lisible. Ne laissez en clair que ce
+  dont le modèle a besoin.
 
 ## Schéma de clés
 
@@ -993,6 +1029,7 @@ Les trois clients offrent les mêmes options :
 | Besoin | Python | JavaScript | PHP |
 |---|---|---|---|
 | Masquer un mot que la détection ignore | `gw.pseudonymize(t, [("PROJET", "Horizon")])` | `gw.pseudonymize(t, [{ type: 'PROJET', value: 'Horizon' }])` | `$gw->pseudonymize($t, [['type' => 'PROJET', 'value' => 'Horizon']])` |
+| Laisser les villes et les sociétés en clair | `gw.pseudonymize(t, unmasked_types=["LOC", "ORG"])` | `gw.pseudonymize(t, [], { unmaskedTypes: ['LOC', 'ORG'] })` | `$gw->pseudonymize($t, unmaskedTypes: ['LOC', 'ORG'])` |
 | Séparer les jetons par dossier | `PseudoGateway(url, cle, tenant_id="dossier-42")` | `new PseudoGateway(url, cle, { tenantId: 'dossier-42' })` | `new PseudoGateway($url, $cle, tenantId: 'dossier-42')` |
 | Erreur à intercepter | `PseudoGatewayError` (`.status`, `.code`) | `PseudoGatewayError` (`.status`, `.code`) | `PseudoGatewayException` (`->status`, `->errorCode`) |
 
