@@ -105,6 +105,30 @@ curl -X POST http://localhost:8080/depseudonymize \
 # -> { "text": "Le client est Marie Dupont, joignable a marie.dupont@gmail.com." }
 ```
 
+### Essayer le proxy
+
+Deux scripts Python, sans rien à installer, sur des données inventées.
+
+**Sur votre machine**, sans rien envoyer à l'extérieur. Le script lance la
+passerelle devant un faux fournisseur, et vérifie que celui-ci ne voit que des
+jetons et que les vraies valeurs reviennent. Presidio doit tourner.
+
+```bash
+cargo build --locked --target-dir target/verif
+python essais/proxy/local.py target/verif/debug/pseudo-gateway
+```
+
+**Sur une passerelle déployée**, avec le vrai OpenAI. L'essai envoie cinq
+requêtes, facturées à votre compte OpenAI. Il crée des jetons fictifs, qui
+restent dans l'espace `essai-proxy`.
+
+```bash
+PGW_URL=https://votre-passerelle PGW_KEY=pgw_votre_cle OPENAI_API_KEY=sk-votre_cle \
+  python essais/proxy/reel.py
+```
+
+**C'est bon si** le script finit par `0 échec(s)`.
+
 ## Contrats des endpoints
 
 ### `POST /pseudonymize`
@@ -211,22 +235,25 @@ Ce qu'il faut savoir avant de s'en servir :
   réencodées : une valeur portant un guillemet ou un saut de ligne laisse
   l'événement lisible. Un jeton que le fournisseur répartit sur plusieurs
   événements (`[PERSON` puis `_1]`) est recollé avant restitution.
-- **JSON rangé dans une chaîne** (arguments d'un appel d'outil, réponse
-  demandée en JSON) : à l'aller, chaque chaîne du document (noms de champ et
-  valeurs) est masquée à part, sans toucher à son écriture ; au retour, les
-  valeurs y sont restituées échappées, pour que le document reste lisible. En
-  flux, cela vaut pour les arguments d'appel d'outil (`arguments`,
-  `partial_json`, `…_arguments.delta`) ; une réponse JSON diffusée par
-  fragments dans le texte de la réponse y est restituée comme du texte.
-  Au-delà de 500 chaînes, un document imbriqué est masqué d'un bloc.
-  Un document rangé dans un autre (du JSON en argument d'un outil) est suivi
-  jusqu'à trois niveaux, sauf en flux, où seul le premier est restitué
-  échappé. Un nombre masqué, tel un numéro de carte écrit sans guillemets,
-  revient entre guillemets.
+- **Appels d'outils et réponses en JSON** : les arguments d'un appel d'outil
+  sont du JSON écrit dans un texte. Le proxy les masque et les restitue sans
+  casser ce JSON : `{"client": "Marie Dupont"}` part en
+  `{"client": "[PERSON_1]"}` et revient à l'identique. Les noms de champ sont
+  masqués aussi. Quatre limites :
+  - un nombre masqué revient entre guillemets : `4111111111111111` devient
+    `"4111111111111111"` ;
+  - en flux, une réponse en JSON hors appel d'outil peut revenir illisible si
+    une valeur contient un guillemet ou un saut de ligne ;
+  - en flux, même risque pour un JSON placé dans les arguments d'un outil
+    lui-même en JSON ; hors flux, trois niveaux sont suivis ;
+  - au-delà de 500 textes, un tel JSON est masqué d'un bloc, et une adresse sur
+    deux lignes peut n'y être masquée qu'en partie.
 - **Cibles joignables** : liste fermée (`PROXY_ALLOWED_HOSTS`), par défaut les
   API publiques de modèles et la boucle locale. Les adresses internes restent
   refusées même en mode `*` — sans quoi la passerelle servirait de relais vers
   le réseau de l'hébergeur et vers les services de métadonnées des clouds.
+  Pour voir la liste appliquée, ouvrez `/proxy` dans un navigateur : elle est
+  dans `hotes_autorises`.
 - **Délai** : `PROXY_TIMEOUT_SECS` (120 s par défaut), indépendant du
   `REQUEST_TIMEOUT_SECS` du reste de l'API, qu'une génération dépasse souvent.
 - `PROXY_ALLOWED_HOSTS=none` éteint complètement le proxy.
@@ -241,20 +268,8 @@ Ce qu'il faut savoir avant de s'en servir :
   application ; si cette garantie compte, appelez `/v1/pseudonymize` avec
   `custom_terms`.
 
-Deux scripts essaient le proxy pour de vrai, sur des données inventées. Le
-premier ne sort pas de la machine : il lance le binaire donné devant un faux
-fournisseur et compare ce que celui-ci a lu à ce qui en revient (Presidio doit
-tourner). Le second vise une passerelle déployée et le vrai OpenAI : cinq
-requêtes facturées à votre compte, et des jetons fictifs qui restent dans
-l'espace `essai-proxy` (`PGW_TENANT` pour en changer).
-
-```bash
-cargo build --locked --target-dir target/verif
-python essais/proxy/local.py target/verif/debug/pseudo-gateway
-
-PGW_URL=https://votre-passerelle PGW_KEY=pgw_votre_cle OPENAI_API_KEY=sk-votre_cle \
-  python essais/proxy/reel.py
-```
+Pour vérifier le proxy sur votre installation, voir
+[Essayer le proxy](#essayer-le-proxy).
 
 ## Données détectées automatiquement
 
