@@ -26,6 +26,10 @@ const CONSIGNE = <<<'TEXTE'
     Si une information te manque, ne l'invente pas : dis en toutes lettres qu'elle reste à préciser.
     TEXTE;
 
+// Un jeton, y compris recopié de travers : [person_1], [PERSON 1], \[PERSON\_1\].
+// La passerelle restitue aussi ces écritures : le filtre doit toutes les connaître.
+const JETON = '/\\\\?\[([A-Za-z]+)(?:\\\\?_|[ \x{00a0}\x{202f}])([0-9]+)\\\\?\]/u';
+
 /** Lit un réglage obligatoire, avec un message clair s'il manque. */
 function reglage(string $nom): string
 {
@@ -71,8 +75,10 @@ function appelerClaude(Client $claude, string $texte): string
 function garderNosJetons(string $texte, array $jetons): string
 {
     return preg_replace_callback(
-        '/\[([A-Z]+_\d+)\]/',
-        static fn (array $m): string => in_array($m[1], $jetons, true) ? $m[0] : '[inconnu]',
+        JETON,
+        static fn (array $m): string => in_array(strtoupper($m[1]) . "_$m[2]", $jetons, true)
+            ? $m[0]
+            : '[inconnu]',
         $texte,
     );
 }

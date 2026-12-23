@@ -24,6 +24,10 @@ Les crochets leur sont réservés : n'écris aucun autre texte entre crochets.
 Si une information te manque, ne l'invente pas : dis en toutes lettres qu'elle \
 reste à préciser."""
 
+# Un jeton, y compris recopié de travers : [person_1], [PERSON 1], \[PERSON\_1\].
+# La passerelle restitue aussi ces écritures : le filtre doit toutes les connaître.
+JETON = re.compile(r"\\?\[([A-Za-z]+)(?:\\?_|[ \u00a0\u202f])([0-9]+)\\?\]")
+
 
 def appeler_claude(texte: str) -> str:
     """Envoie le texte MASQUÉ à Claude et rend sa réponse."""
@@ -49,9 +53,8 @@ def garder_nos_jetons(texte: str, jetons: list[str]) -> str:
     Un numéro inventé peut exister dans le coffre et désigner quelqu'un d'autre :
     on ne restitue que les jetons qu'on a soi-même envoyés.
     """
-    return re.sub(
-        r"\[([A-Z]+_\d+)\]",
-        lambda m: m.group() if m.group(1) in jetons else "[inconnu]",
+    return JETON.sub(
+        lambda m: m.group() if f"{m.group(1).upper()}_{m.group(2)}" in jetons else "[inconnu]",
         texte,
     )
 

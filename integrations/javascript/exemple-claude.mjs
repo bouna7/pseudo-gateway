@@ -21,6 +21,10 @@ Les crochets leur sont réservés : n'écris aucun autre texte entre crochets.
 Si une information te manque, ne l'invente pas : dis en toutes lettres qu'elle \
 reste à préciser.`;
 
+// Un jeton, y compris recopié de travers : [person_1], [PERSON 1], \[PERSON\_1\].
+// La passerelle restitue aussi ces écritures : le filtre doit toutes les connaître.
+const JETON = /\\?\[([A-Za-z]+)(?:\\?_|[ \u00a0\u202f])([0-9]+)\\?\]/g;
+
 /** Envoie le texte MASQUÉ à Claude et rend sa réponse. */
 async function appelerClaude(texte) {
   const reponse = await claude.beta.messages.create({
@@ -51,8 +55,8 @@ async function appelerClaude(texte) {
  * on ne restitue que les jetons qu'on a soi-même envoyés.
  */
 function garderNosJetons(texte, jetons) {
-  return texte.replace(/\[([A-Z]+_\d+)\]/g, (entier, jeton) =>
-    jetons.includes(jeton) ? entier : '[inconnu]',
+  return texte.replace(JETON, (entier, type, numero) =>
+    jetons.includes(`${type.toUpperCase()}_${numero}`) ? entier : '[inconnu]',
   );
 }
 
