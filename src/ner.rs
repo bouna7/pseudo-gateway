@@ -487,7 +487,25 @@ pub async fn enrichir(
 ) {
     let mut trouves = Vec::new();
     detecter(text, &mut trouves).await;
+    completer_les_etablissements(text, &mut trouves);
     terms.extend(en_clair.trier(text, trouves));
+}
+
+/// Ajoute le nom d'un établissement de soins là où rien de déjà trouvé ne le
+/// couvre : quand le modèle l'a vu, son type et ses bornes restent les siens.
+fn completer_les_etablissements(text: &str, trouves: &mut Vec<crate::pseudonymize::CustomTerm>) {
+    for (debut, nom) in crate::categories::noms_d_etablissement(text) {
+        let couvert = trouves.iter().any(|t| {
+            text.match_indices(t.value.as_str())
+                .any(|(i, v)| i <= debut && debut + nom.len() <= i + v.len())
+        });
+        if !couvert {
+            trouves.push(crate::pseudonymize::CustomTerm {
+                typ: "LOC".to_string(),
+                value: nom.to_string(),
+            });
+        }
+    }
 }
 
 async fn detecter(text: &str, terms: &mut Vec<crate::pseudonymize::CustomTerm>) {
@@ -954,6 +972,31 @@ mod tests {
         );
         // Une personne n'est jamais retouchée.
         assert_eq!(lu("Il cite de Gaulle.", &[("PERSON", "de Gaulle")]), ["de Gaulle"]);
+    }
+
+    #[test]
+    fn un_etablissement_n_est_complete_que_si_le_modele_l_a_rate() {
+        let complete = |texte: &str, deja: &[(&str, &str)]| -> Vec<(String, String)> {
+            let mut termes = deja
+                .iter()
+                .map(|(t, v)| crate::pseudonymize::CustomTerm { typ: t.to_string(), value: v.to_string() })
+                .collect();
+            completer_les_etablissements(texte, &mut termes);
+            termes.into_iter().map(|t| (t.typ, t.value)).collect()
+        };
+        let paire = |t: &str, v: &str| (t.to_string(), v.to_string());
+        assert_eq!(complete("À l'hôpital de Lyon.", &[]), [paire("LOC", "Lyon")]);
+        // « Lyon Sud », ailleurs, ne couvre pas cette occurrence-ci.
+        assert_eq!(
+            complete("Lyon Sud, puis l'hôpital de Lyon.", &[("LOC", "Lyon Sud")]),
+            [paire("LOC", "Lyon Sud"), paire("LOC", "Lyon")]
+        );
+        for deja in [("PERSON", "Édouard Herriot"), ("LOC", "hôpital Édouard Herriot")] {
+            assert_eq!(
+                complete("À l'hôpital Édouard Herriot.", &[deja]),
+                [paire(deja.0, deja.1)]
+            );
+        }
     }
 
     #[test]

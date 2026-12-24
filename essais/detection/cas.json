@@ -33,6 +33,7 @@
   {"categorie": "tableau", "cas": "ville derrière son étiquette", "texte": "Lieu de travail Bordeaux, télétravail partiel possible", "sensibles": ["Bordeaux"], "lisibles": ["Lieu de travail", "télétravail"]},
   {"categorie": "tableau", "cas": "rubrique de contrat", "texte": "Rémunération et temps de travail\n\nRémunération brute mensuelle 3 200,00 EUR", "sensibles": [], "lisibles": ["Rémunération", "EUR"]},
   {"categorie": "lieu", "cas": "ville d'un hôpital", "texte": "L'hôpital de Lyon a répondu.", "sensibles": ["Lyon"]},
+  {"categorie": "lieu", "cas": "ville d'un hôpital, que le modèle rate", "texte": "Claire Martin a été hospitalisée trois jours à l'hôpital de Lyon et demande le remboursement de ses frais.", "sensibles": ["Claire", "Martin", "Lyon"]},
   {"categorie": "lieu", "cas": "pays derrière une préposition", "texte": "Il rentre de France demain.", "sensibles": ["France"], "lisibles": ["de"]},
   {"categorie": "choix", "cas": "pays laissé en clair", "texte": "Camille Roussel rentre de France demain.", "en_clair": ["COUNTRY"], "sensibles": ["Camille", "Roussel"], "lisibles": ["France"]},
   {"categorie": "choix", "cas": "CHU laissé en clair", "texte": "Le CHU de Bordeaux a reçu Camille Roussel.", "en_clair": ["HOSPITAL"], "sensibles": ["Camille", "Roussel"], "lisibles": ["CHU de Bordeaux"]},

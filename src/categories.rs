@@ -149,23 +149,48 @@ const MOTS_D_HOPITAL: &[&str] = &[
 /// Établissements désignés par une expression.
 const EXPRESSIONS_D_HOPITAL: &[&str] = &["ap hp", "centre de sante", "maison de sante"];
 
-/// Les mots qui désignent un établissement, en fin de texte : « CHU de », « la
-/// clinique du », « centre hospitalier universitaire de ». Sur une seule ligne.
-static ETABLISSEMENT_EN_FIN: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(
-        r"(?ix)
-        (?: (?P<det>\w+) [\ \u{a0}\u{202f}]+ | \b )
-        (?P<nom>
+/// Les mots qui annoncent le nom d'un établissement : « CHU de », « clinique
+/// du », « centre hospitalier universitaire de ». Sur une seule ligne. À lire
+/// avec les options `i` et `x`.
+const ANNONCE: &str = r"
             (?: (?:centre|groupe|groupement|[ée]tablissement|p[ôo]le)[\ \u{a0}\u{202f}]hospitalier
               | h[ôo]pital | hospices | clinique | polyclinique | maternit[ée] | dispensaire
               | chu | chr | chru | ehpad | (?:centre|maison)[\ ]de[\ ]sant[ée] )
             (?: [\ \u{a0}\u{202f}](?:universitaire|r[ée]gional|intercommunal|civils?|priv[ée]e?|public) )*
             [\ \u{a0}\u{202f}]
             (?: de[\ ]la[\ ] | de[\ ]l['\u{2019}] | (?:de|du|des)[\ \u{a0}\u{202f}] | d['\u{2019}] )?
-        )$",
-    )
+";
+
+/// L'annonce en fin de texte, et le mot qui la précède.
+static ETABLISSEMENT_EN_FIN: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(&format!(
+        r"(?ix) (?: (?P<det>\w+) [\ \u{{a0}}\u{{202f}}]+ | \b ) (?P<nom> {ANNONCE} )$"
+    ))
     .expect("regex des établissements")
 });
+
+/// L'annonce suivie d'un nom propre : jusqu'à quatre mots capitalisés.
+static ETABLISSEMENT_NOMME: Lazy<Regex> = Lazy::new(|| {
+    let mot = r"(?-i:\p{Lu}) \w* (?: ['\u{2019}\-] \w+ )*";
+    Regex::new(&format!(r"(?ix) \b (?: {ANNONCE} ) (?P<propre> {mot} (?: \  {mot} ){{0,3}} )"))
+        .expect("regex des établissements nommés")
+});
+
+/// Les noms propres qui suivent un mot d'établissement, et leur place : « Lyon »
+/// dans « à l'hôpital de Lyon ».
+///
+/// Le modèle les rate selon la phrase. Mesuré le 24/12/2026 : « Le CHU de
+/// Bordeaux l'a reçu » rend la ville, « hospitalisée à l'hôpital de Lyon » ne
+/// rend rien, et la ville partait en clair.
+pub fn noms_d_etablissement(text: &str) -> Vec<(usize, &str)> {
+    ETABLISSEMENT_NOMME
+        .captures_iter(text)
+        .filter_map(|c| c.name("propre"))
+        // « HÔPITAL DE JOUR », en titre, ne nomme personne.
+        .filter(|m| !matches!(normalize::base(m.as_str()).as_str(), "jour" | "semaine" | "nuit"))
+        .map(|m| (m.start(), m.as_str()))
+        .collect()
+}
 
 /// Où commence, dans `avant`, l'établissement dont le nom suit immédiatement.
 ///
@@ -281,6 +306,25 @@ mod tests {
         // Loin dans un texte accentué, la fenêtre tombe au milieu d'une lettre.
         let long = format!("{}le CHU de ", "é".repeat(200));
         assert_eq!(debut_d_hopital(&long).map(|i| &long[i..]), Some("CHU de "));
+    }
+
+    #[test]
+    fn le_nom_d_un_etablissement_se_lit_sans_le_modele() {
+        for (texte, attendu) in [
+            ("Hospitalisée à l'hôpital de Lyon hier.", vec!["Lyon"]),
+            ("à l’hôpital d’Évreux", vec!["Évreux"]),
+            ("CHU de Clermont-Ferrand, clinique Pasteur", vec!["Clermont-Ferrand", "Pasteur"]),
+            ("à l'hôpital Édouard Herriot de Lyon", vec!["Édouard Herriot"]),
+            ("CENTRE HOSPITALIER DE VALENCE", vec!["VALENCE"]),
+            ("dans une clinique de Lyon", vec!["Lyon"]),
+            ("L'hôpital de jour. Il a vu le CHU. Marie aussi.", vec![]),
+            ("HÔPITAL DE JOUR", vec![]),
+            ("Clinique\nMarie Dupont", vec![]),
+            ("Le brochu Lyon", vec![]),
+        ] {
+            let lus: Vec<&str> = noms_d_etablissement(texte).into_iter().map(|(_, n)| n).collect();
+            assert_eq!(lus, attendu, "{texte}");
+        }
     }
 
     /// Un prénom qui est aussi un nom de pays reste une personne.
