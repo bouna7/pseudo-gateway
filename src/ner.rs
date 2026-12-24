@@ -64,9 +64,95 @@ pub async fn analyze(text: &str) -> Result<Vec<PresidioEntity>, reqwest::Error> 
         .await
 }
 
+/// Ce qui cherche les noms de personnes, de lieux et d'organisations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Moteur {
+    /// Le service Presidio, à côté de la passerelle. Réglage par défaut.
+    Presidio,
+    /// Le modèle exécuté dans le processus (voir `ner_integre.rs`), pour une
+    /// installation sans Docker.
+    Integre,
+}
+
+/// Le moteur demandé par `NER_MOTEUR` : `presidio` (ou rien), ou `integre`.
+///
+/// Une valeur inconnue est une erreur, jamais un repli sur Presidio : chez un
+/// client sans Presidio, « NER_MOTEUR=intgre » aurait laissé partir tous les
+/// noms en clair, sans un mot.
+pub fn moteur() -> Result<Moteur, String> {
+    lire_moteur(std::env::var("NER_MOTEUR").ok().as_deref())
+}
+
+fn lire_moteur(valeur: Option<&str>) -> Result<Moteur, String> {
+    let demande = valeur.unwrap_or("").trim().to_lowercase().replace('é', "e");
+    match demande.as_str() {
+        "" | "presidio" => Ok(Moteur::Presidio),
+        "integre" => Ok(Moteur::Integre),
+        _ => Err(format!(
+            "NER_MOTEUR={} n'est pas un moteur connu : écrire « presidio » ou « integre »",
+            valeur.unwrap_or("").trim()
+        )),
+    }
+}
+
+pub fn moteur_integre() -> bool {
+    moteur() == Ok(Moteur::Integre)
+}
+
+/// Pourquoi la détection n'a rendu aucune entité.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Echec {
+    /// Le moteur ne répond pas, ou n'est pas en état de servir.
+    Indisponible(String),
+    /// Le modèle intégré n'a pas fini de lire le texte dans le temps imparti.
+    #[cfg_attr(not(feature = "ner-integre"), allow(dead_code))]
+    TropLong(String),
+}
+
+impl std::fmt::Display for Echec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Echec::Indisponible(m) | Echec::TropLong(m) => f.write_str(m),
+        }
+    }
+}
+
+/// Les entités de `text`, par le moteur choisi. Les deux rendent le même
+/// format : la suite du traitement ne sait pas lequel a répondu.
+async fn analyser(text: &str) -> Result<Vec<PresidioEntity>, Echec> {
+    match moteur().map_err(Echec::Indisponible)? {
+        #[cfg(feature = "ner-integre")]
+        Moteur::Integre => crate::ner_integre::analyser(text).await,
+        #[cfg(not(feature = "ner-integre"))]
+        Moteur::Integre => Err(Echec::Indisponible(
+            "NER_MOTEUR=integre, mais ce programme ne contient pas le détecteur intégré : \
+             prendre le binaire qui le porte, ou compiler avec --features ner-integre"
+                .to_string(),
+        )),
+        Moteur::Presidio => analyze(text).await.map_err(|e| {
+            Echec::Indisponible(format!("Presidio injoignable ({}) : {e}", presidio_url()))
+        }),
+    }
+}
+
+/// À appeler avant d'ouvrir le port : avec le modèle intégré, la passerelle ne
+/// démarre que si le modèle est là et détecte vraiment.
+///
+/// Presidio n'est pas vérifié ici. C'est un service voisin, qui démarre en même
+/// temps que la passerelle et peut revenir après une panne : pour lui, la
+/// détection reste au mieux, et `sonde_ner_au_demarrage` dit ce qu'il en est.
+/// Le modèle intégré, lui, est un fichier : absent ou abîmé au démarrage, il le
+/// restera, et toutes les requêtes laisseraient passer les noms.
+pub async fn verifier_au_demarrage() -> Result<(), String> {
+    match moteur()? {
+        Moteur::Presidio => Ok(()),
+        Moteur::Integre => sonde().await.map(|_| ()),
+    }
+}
+
 /// Texte témoin de la sonde. Un modèle sain en tire une personne et un lieu ;
 /// la détection intégrée de la passerelle ne reconnaîtrait ni l'une ni l'autre.
-const TEMOIN: &str = "Jean Martin habite a Lyon";
+pub(crate) const TEMOIN: &str = "Jean Martin habite a Lyon";
 
 /// Vérifie que la détection automatique fonctionne vraiment.
 ///
@@ -82,13 +168,29 @@ const TEMOIN: &str = "Jean Martin habite a Lyon";
 /// modèle, sans aucun signal. D'où une sonde qui exige une **détection**, pas
 /// seulement une réponse HTTP.
 pub async fn sonde() -> Result<usize, String> {
-    let entities = analyze(TEMOIN)
-        .await
-        .map_err(|e| format!("Presidio injoignable ({}) : {e}", presidio_url()))?;
+    let entities = analyser(TEMOIN).await.map_err(|e| e.to_string())?;
     let utiles = entities
         .iter()
         .filter(|e| map_type(&e.entity_type).is_some())
         .count();
+    if moteur_integre() {
+        // Plus strict que pour Presidio : un fichier abîmé peut se charger et
+        // répondre n'importe quoi. Le témoin doit rendre SA personne et SON lieu.
+        let temoin: Vec<char> = TEMOIN.chars().collect();
+        let trouve = |typ: &str, valeur: &str| {
+            entities.iter().any(|e| {
+                map_type(&e.entity_type) == Some(typ)
+                    && char_slice(&temoin, e.start, e.end).as_deref() == Some(valeur)
+            })
+        };
+        if !trouve("PERSON", "Jean Martin") || !trouve("LOC", "Lyon") {
+            return Err("le modèle intégré ne reconnaît pas le texte témoin : fichier \
+                        abîmé ou autre modèle que celui attendu. Relancer \
+                        « pseudo-gateway telecharger-modele »"
+                .to_string());
+        }
+        return Ok(utiles);
+    }
     if utiles == 0 {
         return Err(format!(
             "Presidio repond mais ne detecte rien sur le texte temoin \
@@ -475,13 +577,17 @@ fn fin_du_nom_propre(chars: &[char], debut: usize) -> usize {
 
 /// Ajoute à `terms` ce que la détection automatique trouve dans `text`.
 ///
-/// **Best effort assumé** : si Presidio est absent ou en panne, on continue avec
-/// les détecteurs à format strict (regex) et les termes fournis, plutôt que de
-/// refuser la requête. Un long texte lui est envoyé par morceaux (cf.
-/// [`MORCEAU`]) ; s'il cesse de répondre en route, ce qu'il a déjà trouvé est
-/// gardé. Les deux appelants (l'endpoint `/v1/pseudonymize` et le
-/// proxy de filtrage) passent par ici, pour qu'un texte soit masqué de la même
-/// façon quel que soit le chemin emprunté.
+/// **Best effort assumé avec Presidio** : s'il est absent ou en panne, on
+/// continue avec les détecteurs à format strict (regex) et les termes fournis,
+/// plutôt que de refuser la requête. Un long texte lui est envoyé par morceaux
+/// (cf. [`MORCEAU`]) ; s'il cesse de répondre en route, ce qu'il a déjà trouvé
+/// est gardé. Les deux appelants (l'endpoint `/v1/pseudonymize` et le proxy de
+/// filtrage) passent par ici, pour qu'un texte soit masqué de la même façon
+/// quel que soit le chemin emprunté.
+///
+/// **Avec le modèle intégré, l'inverse** : si le modèle ne peut pas lire le
+/// texte, la requête est refusée (`503`). Qui a choisi ce moteur n'a pas de
+/// Presidio derrière : continuer, ce serait envoyer les noms en clair.
 ///
 /// Deux passes : le texte tel quel, puis — seulement s'il contient des mots en
 /// capitales — sa version adoucie, pour les noms que le modèle rate autrement
@@ -496,11 +602,17 @@ pub async fn enrichir(
     text: &str,
     terms: &mut Vec<crate::pseudonymize::CustomTerm>,
     en_clair: &crate::pseudonymize::TypesEnClair,
-) {
+) -> Result<(), crate::error::AppError> {
     let mut trouves = Vec::new();
-    detecter(text, &mut trouves).await;
+    detecter(text, &mut trouves).await.map_err(|e| match e {
+        Echec::TropLong(m) => crate::error::AppError::TexteTropLong(m),
+        Echec::Indisponible(m) => crate::error::AppError::Unavailable(format!(
+            "détection des noms indisponible, texte refusé plutôt que masqué à moitié : {m}"
+        )),
+    })?;
     completer_les_etablissements(text, &mut trouves);
     terms.extend(en_clair.trier(text, trouves));
+    Ok(())
 }
 
 /// Ajoute le nom d'un établissement de soins là où rien de déjà trouvé ne le
@@ -606,6 +718,10 @@ const MORCEAU: usize = 20_000;
 /// nom.
 fn decouper(text: &str, taille: usize) -> Vec<(usize, &str)> {
     let taille = taille.max(1);
+    // Un texte vide part quand même : c'est l'appel qui dit si le moteur répond.
+    if text.is_empty() {
+        return vec![(0, text)];
+    }
     let mut morceaux = Vec::new();
     // Début du morceau en cours : en octets, puis en caractères.
     let (mut debut, mut debut_car) = (0, 0);
@@ -684,10 +800,6 @@ where
     let mut entities = Vec::new();
     let mut panne = None;
     for (lus, &(decalage, morceau)) in morceaux.iter().enumerate() {
-        // Rien à lire dans des espaces : un appel de moins.
-        if morceau.trim().is_empty() {
-            continue;
-        }
         match lire(morceau.to_string()).await {
             Ok(trouvees) => entities.extend(trouvees.into_iter().map(|mut e| {
                 e.start += decalage;
@@ -714,11 +826,25 @@ where
     (entities, panne)
 }
 
-async fn analyser_par_morceaux(text: &str) -> (Vec<PresidioEntity>, Option<Panne<reqwest::Error>>) {
-    lire_par_morceaux(text, MORCEAU, |morceau| async move { analyze(&morceau).await }).await
+/// Les entités de `text`, par le moteur choisi.
+///
+/// Seul Presidio lit par morceaux. Le modèle intégré reçoit le texte entier :
+/// il le découpe lui-même en fenêtres qui se recouvrent, et son délai
+/// (`NER_DELAI_S`) vaut pour tout le texte.
+async fn analyser_par_morceaux(text: &str) -> (Vec<PresidioEntity>, Option<Panne<Echec>>) {
+    let taille = if moteur() == Ok(Moteur::Presidio) {
+        MORCEAU
+    } else {
+        usize::MAX
+    };
+    lire_par_morceaux(text, taille, |morceau| async move { analyser(&morceau).await }).await
 }
 
-async fn detecter(text: &str, terms: &mut Vec<crate::pseudonymize::CustomTerm>) {
+/// `Err` seulement quand le moteur n'est pas Presidio : voir [`enrichir`].
+async fn detecter(
+    text: &str,
+    terms: &mut Vec<crate::pseudonymize::CustomTerm>,
+) -> Result<(), Echec> {
     // Sans le modèle : elles restent masquées quand Presidio est indisponible.
     for (typ, value) in societes(text).into_iter().chain(lieux_etiquetes(text)) {
         terms.push(crate::pseudonymize::CustomTerm { typ, value });
@@ -731,7 +857,12 @@ async fn detecter(text: &str, terms: &mut Vec<crate::pseudonymize::CustomTerm>) 
     let efface = effacement.as_ref().map(|(_, e)| e.as_slice());
 
     let (entities, panne) = analyser_par_morceaux(lu).await;
-    if let Some(p) = &panne {
+    let en_panne = panne.is_some();
+    if let Some(p) = panne {
+        // Sans Presidio derrière, un texte que le moteur n'a pas lu est refusé.
+        if moteur() != Ok(Moteur::Presidio) {
+            return Err(p.erreur);
+        }
         tracing::warn!(
             error = %p.erreur,
             morceaux_lus = p.lus,
@@ -747,12 +878,18 @@ async fn detecter(text: &str, terms: &mut Vec<crate::pseudonymize::CustomTerm>) 
     }
 
     // Presidio vient de ne pas répondre : inutile d'attendre son délai encore.
-    if panne.is_some() {
-        return;
+    if en_panne {
+        return Ok(());
     }
     let Some(adouci) = adoucir_majuscules(lu) else {
-        return;
+        return Ok(());
     };
+    // Le modèle intégré lit les capitales sans aide (« CAMILLE ROUSSEL » sort
+    // en personne) : la seconde passe doublait son temps de calcul sans rien
+    // trouver de plus sur les 74 cas de `essais/detection` (24/12/2026).
+    if moteur_integre() {
+        return Ok(());
+    }
     let (entities, panne) = analyser_par_morceaux(&adouci).await;
     if let Some(p) = &panne {
         tracing::warn!(
@@ -768,6 +905,7 @@ async fn detecter(text: &str, terms: &mut Vec<crate::pseudonymize::CustomTerm>) 
     for (typ, value) in noms {
         terms.push(crate::pseudonymize::CustomTerm { typ, value });
     }
+    Ok(())
 }
 
 /// Les mêmes termes sans leurs doublons, chacun à sa première place.
@@ -1172,6 +1310,22 @@ mod tests {
         }
     }
 
+    /// Une faute de frappe dans le réglage ne doit pas ramener à Presidio en
+    /// silence : chez un client sans Presidio, tous les noms partiraient.
+    #[test]
+    fn un_moteur_inconnu_est_une_erreur_et_non_un_repli() {
+        for valeur in [None, Some(""), Some("presidio"), Some(" Presidio ")] {
+            assert_eq!(lire_moteur(valeur), Ok(Moteur::Presidio), "{valeur:?}");
+        }
+        for valeur in ["integre", "INTEGRE", "intégré", " integre "] {
+            assert_eq!(lire_moteur(Some(valeur)), Ok(Moteur::Integre), "{valeur}");
+        }
+        for valeur in ["intgre", "interne", "oui", "aucun", "tract"] {
+            let erreur = lire_moteur(Some(valeur)).expect_err(valeur);
+            assert!(erreur.contains(valeur), "{erreur}");
+        }
+    }
+
     #[test]
     fn un_lieu_coupe_sur_une_preposition_est_redresse() {
         let lu = |texte: &str, morceaux: &[(&str, &str)]| -> Vec<String> {
@@ -1342,7 +1496,7 @@ mod tests {
                 for (decalage, morceau) in morceaux {
                     assert_eq!(decalage, attendu, "{texte:?}, taille {taille}");
                     let n = morceau.chars().count();
-                    assert!(n >= 1 && n <= taille.max(1), "{morceau:?}, taille {taille}");
+                    assert!(n <= taille.max(1) && (n >= 1 || texte.is_empty()), "{morceau:?}");
                     attendu += n;
                 }
             }
@@ -1414,6 +1568,19 @@ mod tests {
         .await;
         let debuts: Vec<usize> = entities.iter().map(|e| e.start).collect();
         assert_eq!(debuts, vec![16, 0]);
+    }
+
+    /// Sans appel, un moteur absent ne se verrait pas : avec le modèle
+    /// intégré, c'est cet échec qui fait refuser la requête.
+    #[tokio::test]
+    async fn un_texte_vide_est_quand_meme_envoye() {
+        let (entities, panne) = lire_par_morceaux("", usize::MAX, |_| {
+            std::future::ready(Err::<Vec<PresidioEntity>, _>("moteur absent"))
+        })
+        .await;
+        assert!(entities.is_empty());
+        let panne = panne.expect("l'appel a eu lieu");
+        assert_eq!((panne.erreur, panne.lus, panne.morceaux), ("moteur absent", 0, 1));
     }
 
     #[tokio::test]

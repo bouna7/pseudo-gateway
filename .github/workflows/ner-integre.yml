@@ -1,0 +1,68 @@
+# Compile le binaire AVEC le détecteur de noms intégré (`--features ner-integre`)
+# pour les six cibles de release.yml, sans rien publier : ni Release, ni image.
+#
+# Sert à savoir si l'option peut être livrée partout. Le détecteur s'appuie sur
+# `tract`, dont une partie est écrite en assembleur : chaque cible a son outil
+# (clang sous Windows ARM64, par exemple), et seule une compilation réelle dit
+# s'il est là.
+#
+# Déclenchement : à la main, ou par un push sur une branche de préparation.
+# Jamais sur `main` ni sur un tag : release.yml reste seul à publier.
+name: ner-integre
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ["claude/epic-yalow-6fe95e", "ner-integre/**"]
+
+permissions:
+  contents: read
+
+jobs:
+  binaires:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: x86_64-unknown-linux-musl, os: ubuntu-24.04, lance: true }
+          - { target: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm, lance: true }
+          - { target: x86_64-pc-windows-msvc, os: windows-latest, lance: true }
+          - { target: aarch64-pc-windows-msvc, os: windows-latest, lance: false }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ner-${{ matrix.target }}
+      - if: contains(matrix.target, 'musl')
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - run: cargo build --release --locked --features ner-integre --target ${{ matrix.target }}
+      # Là où la machine sait exécuter la cible : le binaire démarre-t-il ?
+      - if: matrix.lance
+        shell: bash
+        run: |
+          bin="target/${{ matrix.target }}/release/pseudo-gateway"
+          ls -l "$bin"* && "$bin" --version
+      # Tests du détecteur, une fois, sur la machine la plus disponible.
+      - if: matrix.target == 'x86_64-unknown-linux-musl'
+        run: cargo test --locked --features ner-integre
+
+  # Une seule machine pour les deux architectures, Intel : cf. release.yml.
+  binaires-macos:
+    runs-on: macos-26-intel
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ner-macos
+      - run: cargo build --release --locked --features ner-integre --target aarch64-apple-darwin --target x86_64-apple-darwin
+      - run: |
+          ls -l target/*/release/pseudo-gateway
+          target/x86_64-apple-darwin/release/pseudo-gateway --version

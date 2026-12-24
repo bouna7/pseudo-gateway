@@ -66,6 +66,11 @@ pub enum AppError {
     /// Bonne route, mauvaise méthode HTTP.
     #[error("méthode non autorisée sur cet endpoint : {0}")]
     MethodNotAllowed(String),
+    /// Le détecteur de noms intégré n'a pas fini de lire le texte dans le temps
+    /// imparti. `413` et non `503` : réessayer tel quel échouerait pareil, il
+    /// faut envoyer le texte en morceaux.
+    #[error("{0}")]
+    TexteTropLong(String),
     /// Un service dont dépend la passerelle ne répond pas. Sert aux sondes :
     /// un `503` est ce qu'un orchestrateur sait lire, là où un `200 ok` lui
     /// laisse croire qu'un déploiement dégradé a réussi.
@@ -90,6 +95,7 @@ impl IntoResponse for AppError {
                 (StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported_media_type")
             }
             AppError::PayloadTooLarge => (StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large"),
+            AppError::TexteTropLong(_) => (StatusCode::PAYLOAD_TOO_LARGE, "text_too_long"),
             AppError::UnsupportedContent(_) => {
                 (StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported_media_type")
             }

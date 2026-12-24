@@ -201,7 +201,7 @@ pub async fn pseudonymize(
     let mut terms = termes_fournis(req.custom_terms)?;
 
     // 2) Détection automatique (NER) via Presidio, best effort.
-    ner::enrichir(&req.text, &mut terms, &en_clair).await;
+    ner::enrichir(&req.text, &mut terms, &en_clair).await?;
 
     // 3) Jetonnage + chiffrement (la synchronisation vit dans le store).
     let (text, tokens) = st

@@ -288,6 +288,8 @@ Deux niveaux de détection :
    sans erreur (niveau 1 + `custom_terms` seulement) : **les noms de
    personnes, les villes et les sociétés sans forme juridique écrite partent
    alors en clair**, sauf ceux que l'appelant fournit.
+   Sans Docker, le **détecteur intégré** fait ce travail dans le programme
+   lui-même : voir « Détecter les noms sans Docker ».
 3. **Vos propres termes** (`custom_terms`) : tout ce que vous voulez masquer en
    plus — un nom de projet, un code client, un nom que la détection aurait pu
    manquer. Chaque terme a un `type`, que vous choisissez librement et qui
@@ -736,6 +738,84 @@ réglage contraire. Après toute modification du `.env`, relancez le service
 (`docker compose up -d`, ou relancez le binaire).
 Sans Redis ni Presidio, le service démarre quand même : coffre en mémoire et
 détection intégrée seule (e-mail, téléphone, IBAN, carte, numéro de sécurité sociale, adresse postale, société à forme juridique écrite), sans les noms de personnes ni les villes.
+Pour masquer aussi les noms sans installer Presidio, voir la section suivante.
+
+### Détecter les noms sans Docker (détecteur intégré)
+
+Presidio demande Docker ou Python. Le **détecteur intégré** s'en passe : un
+modèle de reconnaissance des noms tourne dans le programme lui-même et trouve
+les personnes, les lieux et les organisations. C'est une **option** : sans le
+réglage `NER_MOTEUR=integre`, rien ne change et Presidio reste le moteur.
+
+> **État au 24/12/2026 :** l'option est prête mais n'est pas encore dans les
+> binaires publiés. D'ici là, il faut compiler soi-même :
+> `cargo build --release --features ner-integre`. La compilation est vérifiée
+> sur les six cibles (workflow `ner-integre`).
+
+**1. Poser le modèle** (270 Mo, une seule fois). La commande le télécharge
+depuis le dépôt de son éditeur, vérifie son empreinte SHA-256, puis le charge et
+lui fait lire un texte témoin :
+
+```bash
+pseudo-gateway telecharger-modele
+```
+
+Le fichier arrive dans le dossier `modele-ner`, à côté du programme (ou dans
+`NER_MODELE_DIR`). Sur un poste sans accès à Internet, copiez-y `model.onnx` à
+la main puis lancez la même commande : elle ne télécharge rien, elle vérifie le
+fichier présent.
+
+**2. Activer**, dans `.env` :
+
+```
+NER_MOTEUR=integre
+```
+
+**3. Démarrer et vérifier** :
+
+```bash
+pseudo-gateway
+curl http://localhost:8080/health/ner
+# ok — 2 entites detectees sur le texte temoin
+```
+
+**Ce moteur ne laisse pas partir les noms en silence.** Si le modèle manque, est
+abîmé, ou si le réglage est mal écrit (`NER_MOTEUR=intgre`), le service **refuse
+de démarrer** et dit pourquoi. S'il tombe en cours de route, la requête est
+refusée (`503`) au lieu d'être transmise à moitié masquée. Avec Presidio, à
+l'inverse, la passerelle continue sans lui : c'est le comportement historique,
+inchangé.
+
+**Limites connues**, mesurées le 24/12/2026 (`essais/detection/`) :
+
+- **Mémoire** : le programme occupe 300 Mo au repos et 530 Mo en service, au
+  lieu de 10 à 50 Mo. Un texte de plusieurs centaines de milliers de caractères
+  en demande davantage, avec ce moteur comme avec Presidio.
+- **Longs textes** : le modèle lit environ 3 300 caractères par seconde et par
+  cœur. Le tableau donne le temps d'une requête selon la taille du texte :
+
+  | Cœurs | 10 000 caractères | 50 000 | 100 000 | 250 000 | 500 000 |
+  |---|---|---|---|---|---|
+  | 1 | 3 s | 15 s | 31 s | 74 s | 150 s |
+  | 2 | 2 s | 9 s | 18 s | 41 s | 84 s |
+  | 4 | 1 s | 6 s | 12 s | 28 s | 60 s |
+  | Presidio (repère) | 0,4 s | 2 s | 4,5 s | 11 s | 23 s |
+
+  Une requête est coupée à 30 secondes (`REQUEST_TIMEOUT_SECS`). Le détecteur
+  s'arrête donc de lui-même au bout de 20 secondes (`NER_DELAI_S`) et répond
+  `413` avec la taille de morceau à ne pas dépasser : **rien n'est transmis**.
+  Avec ces réglages d'origine, un texte passe jusqu'à 50 000 caractères sur un
+  cœur et 100 000 sur deux ou quatre. Au-delà, envoyez le document en plusieurs
+  morceaux, ou relevez les deux délais.
+- **Une requête longue occupe tous les cœurs** (`NER_FILS` pour en laisser).
+- **Quelques intitulés sont masqués à tort** (« Responsable Qualité »,
+  « Master Finance » pris pour des organisations). Sur les 74 cas d'essai, les
+  noms sont au moins aussi bien trouvés qu'avec Presidio, minuscules comprises.
+- **Français d'abord** : le modèle a été entraîné sur des textes français. Un
+  texte anglais passe souvent, sans garantie.
+
+Le modèle est `cmarkea/distilcamembert-base-ner`, sous licence MIT : voir
+[`modele-ner/LISEZMOI.md`](modele-ner/LISEZMOI.md).
 
 > Le dépôt et les paquets GHCR doivent être **publics** pour que ces URL
 > fonctionnent sans authentification (GitHub → Packages → *Change visibility*).
@@ -1224,6 +1304,8 @@ pseudo-gateway/
 ├── install.sh / install.ps1
 ├── deploy/docker-compose.yml   # pile tout-en-un à partir des images GHCR
 ├── .github/workflows/   # ci.yml (tests 3 OS) + release.yml (binaires + images)
+│                        # + ner-integre.yml (compile l'option sur les six cibles)
+├── modele-ner/          # vocabulaire du détecteur intégré, origine et licence du modèle
 └── src/
     ├── main.rs          # démarrage : configuration, stores, sous-commandes
     ├── app.rs           # état partagé + routeur (CORS, limites, doc)
@@ -1235,6 +1317,7 @@ pseudo-gateway/
     ├── keys.rs          # trousseau : chiffrement versionné + blind index HMAC
     ├── store.rs         # trait VaultStore + InMemoryVaultStore
     ├── error.rs         # AppError / VaultError -> réponses HTTP propres
-    ├── ner.rs           # client NER Presidio (best effort)
+    ├── ner.rs           # détection des noms : choix du moteur, client Presidio
+    ├── ner_integre.rs   # détecteur intégré (option ner-integre) : modèle, téléchargement
     └── pseudonymize.rs  # détection + jetonnage (async, adossé au VaultStore)
 ```
