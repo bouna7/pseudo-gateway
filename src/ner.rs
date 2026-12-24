@@ -8,6 +8,7 @@
 use crate::exclusions;
 use once_cell::sync::Lazy;
 use serde::Deserialize;
+use std::collections::HashSet;
 use std::time::Duration;
 
 #[derive(Deserialize, Debug)]
@@ -231,11 +232,22 @@ fn effacer_formats_stricts(text: &str) -> Option<(String, Vec<bool>)> {
     if plages.is_empty() {
         return None;
     }
+    // Un passage sur les plages, puis un sur le texte : chercher la plage de
+    // chaque caractère coûtait leur produit. Mesuré le 24/12/2026 sur un texte
+    // chargé en téléphones : 73 ms pour 100 000 caractères, et le triple à
+    // chaque doublement.
+    let mut octets = vec![false; text.len()];
+    for (d, f) in plages {
+        let f = f.min(text.len());
+        if d < f {
+            octets[d..f].fill(true);
+        }
+    }
     let mut efface = Vec::new();
     let lu = text
         .char_indices()
         .map(|(i, c)| {
-            let dedans = plages.iter().any(|(d, f)| *d <= i && i < *f);
+            let dedans = octets[i];
             efface.push(dedans);
             if dedans {
                 ' '
@@ -475,8 +487,10 @@ fn fin_du_nom_propre(chars: &[char], debut: usize) -> usize {
 ///
 /// Deux passes : le texte tel quel, puis — seulement s'il contient des mots en
 /// capitales — sa version adoucie, pour les noms que le modèle rate autrement
-/// (cf. [`adoucir_majuscules`]). Les valeurs trouvées deux fois ne posent pas de
-/// problème : la résolution de chevauchement du coffre écarte les doublons.
+/// (cf. [`adoucir_majuscules`]). Une valeur que le modèle rend à chaque
+/// occurrence n'est gardée qu'une fois (cf. [`sans_doublons`]) ; celle que les
+/// deux passes trouvent chacune reste en double, sans conséquence : le coffre
+/// ne cherche un même terme qu'une fois.
 ///
 /// Ce qui est d'une catégorie laissée `en_clair` (pays, banque, hôpital) n'est
 /// pas ajouté ; les termes déjà présents dans `terms` ne sont jamais retirés.
@@ -494,17 +508,62 @@ pub async fn enrichir(
 /// Ajoute le nom d'un établissement de soins là où rien de déjà trouvé ne le
 /// couvre : quand le modèle l'a vu, son type et ses bornes restent les siens.
 fn completer_les_etablissements(text: &str, trouves: &mut Vec<crate::pseudonymize::CustomTerm>) {
-    for (debut, nom) in crate::categories::noms_d_etablissement(text) {
-        let couvert = trouves.iter().any(|t| {
-            text.match_indices(t.value.as_str())
-                .any(|(i, v)| i <= debut && debut + nom.len() <= i + v.len())
-        });
-        if !couvert {
+    let noms = crate::categories::noms_d_etablissement(text);
+    if noms.is_empty() {
+        return;
+    }
+    let mut couverture = Couverture::default();
+    let valeurs: HashSet<&str> = trouves.iter().map(|t| t.value.as_str()).collect();
+    couverture.ajouter(text, valeurs);
+    for (debut, nom) in noms {
+        if !couverture.contient(debut, debut + nom.len()) {
+            couverture.ajouter(text, [nom]);
             trouves.push(crate::pseudonymize::CustomTerm {
                 typ: "LOC".to_string(),
                 value: nom.to_string(),
             });
         }
+    }
+}
+
+/// Les endroits du texte qu'occupent les valeurs déjà trouvées.
+///
+/// Le texte est lu une fois par valeur, et non une fois par valeur **et** par
+/// établissement. Mesuré le 24/12/2026 sur un compte rendu qui nomme trois
+/// établissements par paragraphe : 95 ms pour 100 000 caractères, et le triple
+/// à chaque doublement.
+#[derive(Default)]
+struct Couverture {
+    /// Début et fin, en octets, de chaque occurrence ; triés.
+    plages: Vec<(usize, usize)>,
+    /// `fins[i]` : la fin la plus lointaine parmi `plages[..=i]`.
+    fins: Vec<usize>,
+}
+
+impl Couverture {
+    fn ajouter<'a>(&mut self, text: &str, valeurs: impl IntoIterator<Item = &'a str>) {
+        // Une valeur vide ne couvre rien, et aurait une occurrence par caractère.
+        for valeur in valeurs.into_iter().filter(|v| !v.is_empty()) {
+            self.plages
+                .extend(text.match_indices(valeur).map(|(i, v)| (i, i + v.len())));
+        }
+        // Tri stable : deux suites déjà triées s'y fusionnent en un passage.
+        self.plages.sort();
+        let mut fin = 0;
+        self.fins = self
+            .plages
+            .iter()
+            .map(|&(_, f)| {
+                fin = fin.max(f);
+                fin
+            })
+            .collect();
+    }
+
+    /// `[debut, fin[` tient-il tout entier dans une de ces occurrences ?
+    fn contient(&self, debut: usize, fin: usize) -> bool {
+        let avant = self.plages.partition_point(|&(d, _)| d <= debut);
+        avant > 0 && self.fins[avant - 1] >= fin
     }
 }
 
@@ -527,7 +586,7 @@ async fn detecter(text: &str, terms: &mut Vec<crate::pseudonymize::CustomTerm>) 
             return;
         }
     };
-    let mut trouves = to_terms(text, &entities);
+    let mut trouves = sans_doublons(to_terms(text, &entities));
     trouves.extend(noms_de_famille(&trouves));
     for (typ, value) in trouves {
         terms.push(crate::pseudonymize::CustomTerm { typ, value });
@@ -539,7 +598,7 @@ async fn detecter(text: &str, terms: &mut Vec<crate::pseudonymize::CustomTerm>) 
     match analyze(&adouci).await {
         Ok(entities) => {
             let entities = rogner(text, entities, efface);
-            let mut noms = noms_en_capitales(text, &entities);
+            let mut noms = sans_doublons(noms_en_capitales(text, &entities));
             noms.extend(noms_de_famille(&noms));
             for (typ, value) in noms {
                 terms.push(crate::pseudonymize::CustomTerm { typ, value });
@@ -549,6 +608,23 @@ async fn detecter(text: &str, terms: &mut Vec<crate::pseudonymize::CustomTerm>) 
             tracing::warn!(error = %e, "seconde passe NER (capitales) ignorée")
         }
     }
+}
+
+/// Les mêmes termes sans leurs doublons, chacun à sa première place.
+///
+/// # Pourquoi
+///
+/// Le modèle rend une entité par occurrence : un nom écrit mille fois donnait
+/// mille termes identiques, et chaque étape en aval — recherche dans le texte,
+/// chevauchements — payait le texte entier pour chacun. Mesuré le 24/12/2026
+/// sur 250 000 caractères : 5 182 termes pour 6 valeurs, 6,7 millions de
+/// correspondances, 11 s et 880 Mo dans la passerelle.
+///
+/// Le masquage n'y perd rien : un terme répété retrouve les mêmes occurrences
+/// que le premier.
+fn sans_doublons(termes: Vec<(String, String)>) -> Vec<(String, String)> {
+    let mut vus = HashSet::new();
+    termes.into_iter().filter(|t| vus.insert(t.clone())).collect()
 }
 
 /// Le dernier mot de chaque nom complet détecté, à masquer aussi quand il
@@ -997,6 +1073,78 @@ mod tests {
                 [paire(deja.0, deja.1)]
             );
         }
+    }
+
+    /// La recherche d'avant le 24/12/2026, gardée comme référence : pour
+    /// chaque établissement, chaque valeur déjà trouvée était recherchée dans
+    /// tout le texte.
+    fn completer_par_recherche_directe(
+        text: &str,
+        trouves: &mut Vec<crate::pseudonymize::CustomTerm>,
+    ) {
+        for (debut, nom) in crate::categories::noms_d_etablissement(text) {
+            let couvert = trouves.iter().any(|t| {
+                text.match_indices(t.value.as_str())
+                    .any(|(i, v)| i <= debut && debut + nom.len() <= i + v.len())
+            });
+            if !couvert {
+                trouves.push(crate::pseudonymize::CustomTerm {
+                    typ: "LOC".to_string(),
+                    value: nom.to_string(),
+                });
+            }
+        }
+    }
+
+    /// Lire le texte une fois par valeur ne change rien à ce qui est ajouté,
+    /// que le modèle ait vu l'établissement en entier, à moitié ou pas du tout.
+    #[test]
+    fn un_etablissement_est_complete_comme_par_la_recherche_directe() {
+        let texte = "Camille Roussel a été reçue à l'hôpital Édouard Herriot, puis au CHU de \
+                     Bordeaux. Karim Benali, de la clinique Pasteur de Toulouse, a vu Bordeaux \
+                     Métropole et l'hôpital de Lyon Sud.\n"
+            .repeat(20);
+        let cas: [&[(&str, &str)]; 5] = [
+            &[],
+            &[("PERSON", "Édouard Herriot"), ("LOC", "Bordeaux")],
+            &[("LOC", "hôpital Édouard Herriot"), ("LOC", "Lyon Sud"), ("LOC", "Bordeaux Métropole")],
+            &[("LOC", "CHU de Bordeaux. Karim"), ("ORG", "Pasteur de Toulouse"), ("LOC", "Lyon")],
+            &[("PERSON", ""), ("LOC", "Pasteur"), ("LOC", "Pasteur"), ("PERSON", "Herriot")],
+        ];
+        for deja in cas {
+            let termes = || -> Vec<crate::pseudonymize::CustomTerm> {
+                deja.iter()
+                    .map(|(t, v)| crate::pseudonymize::CustomTerm { typ: t.to_string(), value: v.to_string() })
+                    .collect()
+            };
+            let lus = |t: Vec<crate::pseudonymize::CustomTerm>| -> Vec<(String, String)> {
+                t.into_iter().map(|t| (t.typ, t.value)).collect()
+            };
+            let (mut attendu, mut rendu) = (termes(), termes());
+            completer_par_recherche_directe(&texte, &mut attendu);
+            completer_les_etablissements(&texte, &mut rendu);
+            assert!(attendu.len() > deja.len(), "{deja:?} : rien à compléter, le cas ne prouve rien");
+            assert_eq!(lus(rendu), lus(attendu), "{deja:?}");
+        }
+    }
+
+    /// Mesuré le 24/12/2026 : le modèle rend une entité par occurrence, et un
+    /// texte de 250 000 caractères donnait 5 182 termes pour 6 valeurs.
+    #[test]
+    fn une_valeur_rendue_a_chaque_occurrence_ne_donne_qu_un_terme() {
+        let terme = |typ: &str, v: &str| (typ.to_string(), v.to_string());
+        let rendus = vec![
+            terme("PERSON", "Camille Roussel"),
+            terme("LOC", "Lyon"),
+            terme("PERSON", "Camille Roussel"),
+            // Même valeur sous un autre type : ce n'est pas un doublon.
+            terme("PERSON", "Lyon"),
+            terme("LOC", "Lyon"),
+        ];
+        assert_eq!(
+            sans_doublons(rendus),
+            vec![terme("PERSON", "Camille Roussel"), terme("LOC", "Lyon"), terme("PERSON", "Lyon")]
+        );
     }
 
     #[test]
@@ -1468,6 +1616,10 @@ mod tests {
             vec![("PERSON".to_string(), "Julie Robert".to_string())]
         );
         assert!(effacer_formats_stricts("Julie Robert habite à Lyon.").is_none());
+        // Chaque donnée est effacée, où qu'elle soit, et rien d'autre.
+        let texte = "Éric : 06 12 34 56 78, éric@exemple.fr ; Zoé : 07 98 76 54 32 — fin";
+        let (lu, _) = effacer_formats_stricts(texte).unwrap();
+        assert_eq!(lu, "Éric :               ,                 ; Zoé :                — fin");
     }
 
     /// Garde-fou : une entité qui enjamberait une donnée effacée est coupée en

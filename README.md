@@ -333,6 +333,22 @@ tableau masqué / en clair / trop masqué. Mesure du 23/12/2026 avec Presidio :
 32 cas masqués sur 33. Reste en clair un nom de famille qui est aussi un mot
 courant, écrit en minuscules (« lucas petit »).
 
+Le temps et la mémoire d'un texte très long se mesurent à part :
+
+```bash
+python essais/detection/long_texte.py target/verif/release/pseudo-gateway 50000 250000
+```
+
+Le script lance le binaire sur un port libre et relève, pour chaque taille, la
+durée, la mémoire la plus haute et les noms restés lisibles. Mesure du
+24/12/2026 sur 250 000 caractères chargés en noms : 9,5 s et 18 Mo, dont 9,4 s
+passées à attendre Presidio. Ce temps-là croît plus vite que le texte (1,2 s
+pour 50 000 caractères, 28 s pour 500 000), et **au-delà du délai
+`PRESIDIO_TIMEOUT_MS` (4 s par défaut) la passerelle répond sans lui** : les
+noms et les lieux partent en clair, avec un avertissement au journal. Sur la
+machine de mesure, c'est le cas dès 250 000 caractères. Pour un long document,
+l'envoyer par morceaux ou relever ce délai.
+
 Dans un tableau extrait d'un PDF, l'étiquette et la valeur se suivent sur une
 ligne. L'étiquette reste lisible et seule la valeur est jetonnée :
 « L'employeur `[ORG_1]` SAS », « Convention collective applicable `[ORG_2]` ».

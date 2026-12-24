@@ -131,6 +131,12 @@ impl TypesEnClair {
         if laissees.is_empty() {
             return trouves;
         }
+        // Une valeur relevée à chaque occurrence n'est retirée qu'une fois :
+        // la fois suivante ne trouverait plus rien, après avoir relu et
+        // recopié tout le texte. Seule une valeur à cheval sur deux lignes
+        // peut reparaître une fois ses voisines retirées ; elle est rejouée.
+        let mut vues = HashSet::new();
+        laissees.retain(|v| v.is_empty() || v.contains('\n') || vues.insert(*v));
         let mut ailleurs = text.to_string();
         for valeur in &laissees {
             ailleurs = ailleurs.replace(valeur, "\n");
@@ -843,9 +849,14 @@ impl Vault {
         //    (termes fournis + regex), avec leurs plages d'octets. On ne mute pas
         //    le texte pendant la détection (fini les collisions de sous-chaînes /
         //    l'ordre de remplacement sensible de l'ancien `out.replace`).
+        //
+        //    Un terme fourni deux fois n'est cherché qu'une fois : le second
+        //    retrouverait les mêmes plages, que la résolution des chevauchements
+        //    écarte de toute façon — mais après les avoir toutes comparées.
         let mut hits: Vec<Hit> = Vec::new();
+        let mut vus: HashSet<(&str, &str)> = HashSet::new();
         for t in custom {
-            if t.value.is_empty() {
+            if t.value.is_empty() || !vus.insert((t.typ.as_str(), t.value.as_str())) {
                 continue;
             }
             for (start, sub) in text.match_indices(t.value.as_str()) {
@@ -1453,6 +1464,11 @@ mod tests {
         };
         let hopital = &["HOSPITAL"][..];
         assert_eq!(restants(hopital, "Roussel est au CHU de Bordeaux."), ["Roussel"]);
+        // Nommé deux fois, l'établissement donne le même verdict.
+        assert_eq!(
+            restants(hopital, "Roussel est au CHU de Bordeaux. Le CHU de Bordeaux l'a gardé."),
+            ["Roussel"]
+        );
         for texte in [
             "Roussel travaille au CHU de Bordeaux et habite à Bordeaux.",
             "Roussel est dans une clinique de Bordeaux.",
@@ -1770,6 +1786,33 @@ mod tests {
             .unwrap();
         assert_eq!(clean, "[PERSON_1] arrive demain");
         assert_eq!(tokens, vec!["PERSON_1".to_string()]);
+    }
+
+    /// Mesuré le 24/12/2026 : le modèle rend un terme par occurrence, et un
+    /// texte de 250 000 caractères en fournissait 5 182 pour 6 valeurs — 11 s
+    /// et 880 Mo. Répétés, les termes doivent donner exactement le masquage
+    /// des termes uniques, y compris quand deux types se disputent une valeur :
+    /// le premier fourni l'emporte.
+    #[tokio::test]
+    async fn un_terme_repete_ne_change_pas_le_masquage() {
+        let texte = "Marie Dupont habite 12 rue des Lilas, 69003 Lyon. \
+                     Lyon plaît à Marie Dupont, et Dupont à Lyon.";
+        let uniques = || {
+            vec![
+                terme("PERSON", "Marie Dupont"),
+                terme("LOC", "Lyon"),
+                terme("PERSON", "Lyon"),
+                terme("PERSON", "Dupont"),
+            ]
+        };
+        let repetes: Vec<CustomTerm> = (0..50).flat_map(|_| uniques()).collect();
+        let une_fois = vault().pseudonymize("t1", texte, &uniques()).await.unwrap();
+        let cinquante = vault().pseudonymize("t1", texte, &repetes).await.unwrap();
+        assert_eq!(une_fois, cinquante);
+        assert_eq!(
+            une_fois.0,
+            "[PERSON_1] habite [ADDRESS_1]. [LOC_1] plaît à [PERSON_1], et [PERSON_2] à [LOC_1]."
+        );
     }
 
     /// Le NER (Presidio FR) étiquette parfois une adresse e-mail comme LOCATION,
