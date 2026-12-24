@@ -22,8 +22,9 @@ pub struct PresidioEntity {
     pub score: f32,
 }
 
-/// Timeout (ms) de l'appel Presidio. La détection NER reste best-effort : si
-/// Presidio est lent ou indisponible, on n'attend pas indéfiniment.
+/// Timeout (ms) d'un appel Presidio — un par morceau de texte, cf. [`MORCEAU`].
+/// La détection NER reste best-effort : si Presidio est lent ou indisponible,
+/// on n'attend pas indéfiniment.
 fn timeout_ms() -> u64 {
     std::env::var("PRESIDIO_TIMEOUT_MS")
         .ok()
@@ -113,24 +114,18 @@ pub fn map_type(presidio_type: &str) -> Option<&'static str> {
     }
 }
 
-/// Découpe `text` selon des offsets en CARACTÈRES (et non en octets), pour rester
-/// correct sur du texte accentué (français).
-fn char_slice(text: &str, start_char: usize, end_char: usize) -> Option<String> {
-    if start_char >= end_char {
+/// Lit `[start_char, end_char[` dans un texte déjà mis en CARACTÈRES : les
+/// offsets de Presidio ne sont pas des octets, et le français est accentué.
+///
+/// Le texte est mis en caractères par l'appelant, une fois pour toutes ses
+/// entités. Le refaire ici, pour chacune, coûtait leur produit dans la seconde
+/// passe. Mesuré le 24/12/2026 sur un texte varié, à titres en capitales :
+/// 5 s pour 250 000 caractères, 22 s pour 500 000.
+fn char_slice(chars: &[char], start_char: usize, end_char: usize) -> Option<String> {
+    if start_char >= end_char || end_char > chars.len() {
         return None;
     }
-    let chars: Vec<(usize, char)> = text.char_indices().collect();
-    let n = chars.len();
-    if end_char > n {
-        return None;
-    }
-    let start_byte = chars[start_char].0;
-    let end_byte = if end_char == n {
-        text.len()
-    } else {
-        chars[end_char].0
-    };
-    Some(text[start_byte..end_byte].to_string())
+    Some(chars[start_char..end_char].iter().collect())
 }
 
 /// Remet une capitale initiale sur chaque mot écrit ENTIÈREMENT en majuscules.
@@ -190,10 +185,11 @@ fn adoucir_majuscules(text: &str) -> Option<String> {
 /// organisations ni les lieux en capitales ne sont mieux reconnus une fois
 /// adoucis. Un nom de personne en tête de CV, lui, fait toujours deux mots.
 fn noms_en_capitales(original: &str, entities: &[PresidioEntity]) -> Vec<(String, String)> {
+    let chars: Vec<char> = original.chars().collect();
     entities
         .iter()
         .filter(|e| e.entity_type == "PERSON")
-        .filter_map(|e| char_slice(original, e.start, e.end))
+        .filter_map(|e| char_slice(&chars, e.start, e.end))
         // Avant de compter les mots : « MADAME DUPONT » n'en fait qu'un de nom.
         .map(|v| exclusions::sans_civilite(&v).to_string())
         // « SAS de Lyon » adouci en « Sas de Lyon » passait pour une personne.
@@ -481,7 +477,9 @@ fn fin_du_nom_propre(chars: &[char], debut: usize) -> usize {
 ///
 /// **Best effort assumé** : si Presidio est absent ou en panne, on continue avec
 /// les détecteurs à format strict (regex) et les termes fournis, plutôt que de
-/// refuser la requête. Les deux appelants (l'endpoint `/v1/pseudonymize` et le
+/// refuser la requête. Un long texte lui est envoyé par morceaux (cf.
+/// [`MORCEAU`]) ; s'il cesse de répondre en route, ce qu'il a déjà trouvé est
+/// gardé. Les deux appelants (l'endpoint `/v1/pseudonymize` et le
 /// proxy de filtrage) passent par ici, pour qu'un texte soit masqué de la même
 /// façon quel que soit le chemin emprunté.
 ///
@@ -567,6 +565,159 @@ impl Couverture {
     }
 }
 
+/// Taille visée d'un morceau envoyé au modèle, en caractères.
+///
+/// # Pourquoi découper
+///
+/// Le temps que Presidio met à lire un texte croît plus vite que ce texte.
+/// Mesuré le 24/12/2026 sur un texte chargé en noms : 1,2 s pour 50 000
+/// caractères, 10,5 s pour 250 000, 90 s pour un million. Passé le délai de
+/// `PRESIDIO_TIMEOUT_MS` (4 s), la passerelle répondait sans lui : les noms
+/// d'un long document partaient en clair. Le même texte de 250 000 caractères
+/// lu par morceaux prend 5,4 à 6,2 s, que les morceaux fassent 5 000 ou 50 000
+/// caractères, et rend les mêmes entités.
+///
+/// À 20 000 caractères, un appel dure 0,4 s sur la machine de mesure : le
+/// délai, qui vaut désormais pour chaque morceau, garde de la marge sur une
+/// machine plus lente. Un texte plus court part en un seul appel, comme avant.
+const MORCEAU: usize = 20_000;
+
+/// Découpe `text` en morceaux d'au plus `taille` caractères, qui se suivent
+/// sans rien perdre ni répéter. Chaque morceau est rendu avec la place de son
+/// premier caractère, en CARACTÈRES : c'est ce qu'il faut ajouter aux offsets
+/// que le modèle rend sur lui.
+///
+/// # Où l'on coupe
+///
+/// Le modèle décide qu'un mot est un nom d'après ses voisins : couper change
+/// ces voisins. On coupe donc là où le texte s'interrompt déjà, dans la
+/// seconde moitié du morceau, au dernier endroit du meilleur rang trouvé :
+///
+/// 1. après une ligne vide — aucune entité ne la traverse (cf. [`rogner`]) ;
+/// 2. après une ligne qui finit une phrase ;
+/// 3. après une phrase ;
+/// 4. après une ligne — un PDF replie « Claire⏎Martin », d'où ce rang ;
+/// 5. après un mot.
+///
+/// Faute de mieux — dix mille caractères sans un espace —, à `taille`.
+///
+/// Un point ne finit une phrase que derrière un mot de cinq lettres au
+/// moins : ni « M. », ni « Dr. », ni « Mlle. » ne séparent une civilité de son
+/// nom.
+fn decouper(text: &str, taille: usize) -> Vec<(usize, &str)> {
+    let taille = taille.max(1);
+    let mut morceaux = Vec::new();
+    // Début du morceau en cours : en octets, puis en caractères.
+    let (mut debut, mut debut_car) = (0, 0);
+    while debut < text.len() {
+        // Dernière coupe vue pour chaque rang : fin en octets, longueur en
+        // caractères.
+        let mut coupes: [Option<(usize, usize)>; 5] = [None; 5];
+        // À défaut : tout ce qui reste, ou `taille` caractères.
+        let mut coupe = (text.len(), 0);
+        let mut reste_entier = true;
+        let (mut n, mut lettres, mut retours, mut phrase_finie) = (0, 0, 0, false);
+        for (i, c) in text[debut..].char_indices() {
+            if n == taille {
+                coupe = (debut + i, n);
+                reste_entier = false;
+                break;
+            }
+            n += 1;
+            if !c.is_whitespace() {
+                phrase_finie = matches!(c, '!' | '?' | '…') || (c == '.' && lettres >= 5);
+                lettres = if c.is_alphabetic() { lettres + 1 } else { 0 };
+                retours = 0;
+                continue;
+            }
+            lettres = 0;
+            let ligne = c == '\n';
+            retours += usize::from(ligne);
+            let rang = match (ligne, phrase_finie) {
+                (true, _) if retours >= 2 => 0,
+                (true, true) => 1,
+                (false, true) => 2,
+                (true, false) => 3,
+                (false, false) => 4,
+            };
+            if n >= taille / 2 {
+                coupes[rang] = Some((debut + i + c.len_utf8(), n));
+            }
+        }
+        if !reste_entier {
+            coupe = coupes.into_iter().flatten().next().unwrap_or(coupe);
+        }
+        morceaux.push((debut_car, &text[debut..coupe.0]));
+        debut_car += coupe.1;
+        debut = coupe.0;
+    }
+    morceaux
+}
+
+/// Le morceau resté sans réponse, et où l'on en était.
+struct Panne<E> {
+    erreur: E,
+    /// Morceaux lus avant lui.
+    lus: usize,
+    morceaux: usize,
+}
+
+/// Les entités de `text`, lu par `lire` morceau après morceau (cf.
+/// [`MORCEAU`]), avec des offsets qui valent pour le texte entier.
+///
+/// # Quand un morceau reste sans réponse
+///
+/// Les suivants ne sont pas envoyés — un Presidio muet ferait attendre son
+/// délai une fois par morceau — et ce que les précédents ont donné est rendu
+/// avec la panne. Un nom trouvé dans le début du texte y est masqué partout :
+/// c'est autant qui ne part pas en clair.
+async fn lire_par_morceaux<F, Fut, E>(
+    text: &str,
+    taille: usize,
+    lire: F,
+) -> (Vec<PresidioEntity>, Option<Panne<E>>)
+where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<PresidioEntity>, E>>,
+{
+    let morceaux = decouper(text, taille);
+    let mut entities = Vec::new();
+    let mut panne = None;
+    for (lus, &(decalage, morceau)) in morceaux.iter().enumerate() {
+        // Rien à lire dans des espaces : un appel de moins.
+        if morceau.trim().is_empty() {
+            continue;
+        }
+        match lire(morceau.to_string()).await {
+            Ok(trouvees) => entities.extend(trouvees.into_iter().map(|mut e| {
+                e.start += decalage;
+                e.end += decalage;
+                e
+            })),
+            Err(erreur) => {
+                panne = Some(Panne { erreur, lus, morceaux: morceaux.len() });
+                break;
+            }
+        }
+    }
+    if morceaux.len() > 1 {
+        // L'ordre d'un seul appel : Presidio trie par score décroissant, puis
+        // par début, puis du plus long au plus court. À valeur égale, le
+        // premier type rendu l'emporte — il ne doit pas dépendre de la coupe.
+        entities.sort_by(|a, b| {
+            b.score
+                .total_cmp(&a.score)
+                .then(a.start.cmp(&b.start))
+                .then((b.end - b.start).cmp(&(a.end - a.start)))
+        });
+    }
+    (entities, panne)
+}
+
+async fn analyser_par_morceaux(text: &str) -> (Vec<PresidioEntity>, Option<Panne<reqwest::Error>>) {
+    lire_par_morceaux(text, MORCEAU, |morceau| async move { analyze(&morceau).await }).await
+}
+
 async fn detecter(text: &str, terms: &mut Vec<crate::pseudonymize::CustomTerm>) {
     // Sans le modèle : elles restent masquées quand Presidio est indisponible.
     for (typ, value) in societes(text).into_iter().chain(lieux_etiquetes(text)) {
@@ -579,34 +730,43 @@ async fn detecter(text: &str, terms: &mut Vec<crate::pseudonymize::CustomTerm>) 
     let lu = effacement.as_ref().map_or(text, |(t, _)| t.as_str());
     let efface = effacement.as_ref().map(|(_, e)| e.as_slice());
 
-    let entities = match analyze(lu).await {
-        Ok(e) => ajuster_les_lieux(text, rogner(text, e, efface)),
-        Err(e) => {
-            tracing::warn!(error = %e, "NER (Presidio) indisponible — repli regex + termes manuels");
-            return;
-        }
-    };
+    let (entities, panne) = analyser_par_morceaux(lu).await;
+    if let Some(p) = &panne {
+        tracing::warn!(
+            error = %p.erreur,
+            morceaux_lus = p.lus,
+            morceaux = p.morceaux,
+            "NER (Presidio) indisponible — repli regex + termes manuels"
+        );
+    }
+    let entities = ajuster_les_lieux(text, rogner(text, entities, efface));
     let mut trouves = sans_doublons(to_terms(text, &entities));
     trouves.extend(noms_de_famille(&trouves));
     for (typ, value) in trouves {
         terms.push(crate::pseudonymize::CustomTerm { typ, value });
     }
 
+    // Presidio vient de ne pas répondre : inutile d'attendre son délai encore.
+    if panne.is_some() {
+        return;
+    }
     let Some(adouci) = adoucir_majuscules(lu) else {
         return;
     };
-    match analyze(&adouci).await {
-        Ok(entities) => {
-            let entities = rogner(text, entities, efface);
-            let mut noms = sans_doublons(noms_en_capitales(text, &entities));
-            noms.extend(noms_de_famille(&noms));
-            for (typ, value) in noms {
-                terms.push(crate::pseudonymize::CustomTerm { typ, value });
-            }
-        }
-        Err(e) => {
-            tracing::warn!(error = %e, "seconde passe NER (capitales) ignorée")
-        }
+    let (entities, panne) = analyser_par_morceaux(&adouci).await;
+    if let Some(p) = &panne {
+        tracing::warn!(
+            error = %p.erreur,
+            morceaux_lus = p.lus,
+            morceaux = p.morceaux,
+            "seconde passe NER (capitales) interrompue"
+        );
+    }
+    let entities = rogner(text, entities, efface);
+    let mut noms = sans_doublons(noms_en_capitales(text, &entities));
+    noms.extend(noms_de_famille(&noms));
+    for (typ, value) in noms {
+        terms.push(crate::pseudonymize::CustomTerm { typ, value });
     }
 }
 
@@ -998,6 +1158,11 @@ fn est_un_nom_propre(mot: &str) -> bool {
 mod tests {
     use super::*;
 
+    /// Ce que l'entité désigne dans `texte`.
+    fn valeur(texte: &str, e: &PresidioEntity) -> Option<String> {
+        char_slice(&texte.chars().collect::<Vec<char>>(), e.start, e.end)
+    }
+
     fn entite(typ: &str, start: usize, end: usize) -> PresidioEntity {
         PresidioEntity {
             entity_type: typ.to_string(),
@@ -1019,7 +1184,7 @@ mod tests {
                 .collect();
             ajuster_les_lieux(texte, entites)
                 .iter()
-                .map(|e| char_slice(texte, e.start, e.end).unwrap())
+                .map(|e| valeur(texte, e).unwrap())
                 .collect()
         };
         for (texte, rendu, attendu) in [
@@ -1145,6 +1310,130 @@ mod tests {
             sans_doublons(rendus),
             vec![terme("PERSON", "Camille Roussel"), terme("LOC", "Lyon"), terme("PERSON", "Lyon")]
         );
+    }
+
+    /// Toutes les occurrences de `valeur` dans `morceau`, en offsets de
+    /// CARACTÈRES comptés depuis le début du morceau — ce que rend Presidio.
+    fn occurrences(morceau: &str, valeur: &str) -> Vec<PresidioEntity> {
+        morceau
+            .match_indices(valeur)
+            .map(|(i, v)| {
+                let debut = morceau[..i].chars().count();
+                entite("PERSON", debut, debut + v.chars().count())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn les_morceaux_se_suivent_sans_rien_perdre() {
+        let textes = [
+            "",
+            "Camille Roussel",
+            "Madame Camille Roussel, domiciliée à Lyon.\n\nSon dossier est suivi.\nÀ bientôt ! Été… fini ?",
+            "ééééééééééééééééééééééééééééééééééééééééé",
+            "\n\n\n   \n",
+        ];
+        for texte in textes {
+            for taille in [0, 1, 2, 7, 20, 1000] {
+                let morceaux = decouper(texte, taille);
+                let recolle: String = morceaux.iter().map(|(_, m)| *m).collect();
+                assert_eq!(recolle, texte, "taille {taille}");
+                let mut attendu = 0;
+                for (decalage, morceau) in morceaux {
+                    assert_eq!(decalage, attendu, "{texte:?}, taille {taille}");
+                    let n = morceau.chars().count();
+                    assert!(n >= 1 && n <= taille.max(1), "{morceau:?}, taille {taille}");
+                    attendu += n;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn un_texte_court_part_en_un_seul_morceau() {
+        let texte = "Camille Roussel habite Lyon.\n\nKarim Benali aussi. ".repeat(300);
+        assert!(texte.chars().count() < MORCEAU);
+        assert_eq!(decouper(&texte, MORCEAU), vec![(0, texte.as_str())]);
+    }
+
+    #[test]
+    fn on_coupe_la_ou_le_texte_s_interrompt_deja() {
+        let premier = |texte: &'static str, taille: usize| decouper(texte, taille)[0].1;
+        // La ligne vide l'emporte sur tout ce qui la suit.
+        assert_eq!(
+            premier("Premier paragraphe.\n\nSecond paragraphe. Sa suite.\nEt la fin du texte", 40),
+            "Premier paragraphe.\n\n"
+        );
+        // La ligne qui finit une phrase, sur celle qui replie un nom.
+        assert_eq!(
+            premier("Première ligne terminée.\nClaire\nMartin est venue hier", 40),
+            "Première ligne terminée.\n"
+        );
+        // La fin de phrase, sur la fin de mot.
+        assert_eq!(
+            premier("Il est venu hier matin. Puis il a pris le train de Lyon", 44),
+            "Il est venu hier matin. "
+        );
+        // « M. » ne finit pas une phrase : on ne coupe pas devant le nom.
+        assert_eq!(
+            premier("Il a vu hier M. Dupont. Puis il a pris le train de Lyon", 30),
+            "Il a vu hier M. Dupont. "
+        );
+        // La ligne, sur la fin de mot.
+        assert_eq!(
+            premier("Dossier de Claire Martin\nsuivi par Karim Benali de Lyon", 44),
+            "Dossier de Claire Martin\n"
+        );
+        // Le mot, plutôt que son milieu.
+        assert_eq!(premier("Camille Roussel et Karim Benali", 22), "Camille Roussel et ");
+        // Rien dans la seconde moitié du morceau : à la taille.
+        assert_eq!(premier("Un mot puis0123456789012345678901234567890", 30).chars().count(), 30);
+    }
+
+    #[tokio::test]
+    async fn les_offsets_d_un_morceau_valent_pour_le_texte_entier() {
+        let texte = "Été à Besançon : Camille Roussel a écrit.\n\nRéponse de Karim à Mme Roussel.\n\n".repeat(40);
+        let (entities, panne) = lire_par_morceaux(&texte, 100, |morceau| {
+            std::future::ready(Ok::<_, String>(occurrences(&morceau, "Roussel")))
+        })
+        .await;
+        assert!(panne.is_none());
+        assert_eq!(entities.len(), 80);
+        let debuts: Vec<usize> = entities.iter().map(|e| e.start).collect();
+        assert!(debuts.windows(2).all(|d| d[0] < d[1]), "dans l'ordre du texte");
+        for e in &entities {
+            assert_eq!(valeur(&texte, e).as_deref(), Some("Roussel"));
+        }
+    }
+
+    #[tokio::test]
+    async fn un_seul_morceau_garde_l_ordre_rendu() {
+        let (entities, _) = lire_par_morceaux("Karim Benali et Camille Roussel", 1000, |_| {
+            std::future::ready(Ok::<_, String>(vec![entite("PERSON", 16, 31), entite("PERSON", 0, 12)]))
+        })
+        .await;
+        let debuts: Vec<usize> = entities.iter().map(|e| e.start).collect();
+        assert_eq!(debuts, vec![16, 0]);
+    }
+
+    #[tokio::test]
+    async fn un_morceau_sans_reponse_garde_ce_qui_precede() {
+        let texte = "Camille Roussel a écrit.\n\nPANNE ici.\n\nKarim Benali a répondu.\n\nFin.\n\n";
+        let appels = std::cell::Cell::new(0);
+        let (entities, panne) = lire_par_morceaux(texte, 30, |morceau| {
+            appels.set(appels.get() + 1);
+            std::future::ready(if morceau.contains("PANNE") {
+                Err("délai dépassé")
+            } else {
+                Ok(occurrences(&morceau, "Camille Roussel"))
+            })
+        })
+        .await;
+        let panne = panne.expect("le deuxième morceau ne répond pas");
+        assert_eq!((panne.erreur, panne.lus, panne.morceaux), ("délai dépassé", 1, 3));
+        assert_eq!(appels.get(), 2, "les morceaux suivants ne sont pas envoyés");
+        assert_eq!(entities.len(), 1);
+        assert_eq!(valeur(texte, &entities[0]).as_deref(), Some("Camille Roussel"));
     }
 
     #[test]

@@ -15,14 +15,17 @@ zéro, et ne le vaut plus quand Presidio n'a pas répondu dans le délai.
 
 Le texte est un paragraphe répété, chargé en noms. PGW_TEXTE=soins en prend un
 autre, qui nomme des établissements de soins, PGW_TEXTE=contacts un troisième,
-chargé en téléphones et en e-mails ; PGW_EN_CLAIR=HOSPITAL demande de laisser
-les établissements lisibles. Le délai laissé à Presidio est levé (dix minutes) ;
-PRESIDIO_TIMEOUT_MS le remet à la valeur voulue, 4000 pour celle d'origine.
+chargé en téléphones et en e-mails, PGW_TEXTE=varie un texte tiré au sort
+(toujours le même) : des paragraphes de longueurs diverses, des lignes
+repliées, des titres en capitales, seize prénoms et seize noms.
+PGW_EN_CLAIR=HOSPITAL demande de laisser les établissements lisibles. Le délai
+laissé à Presidio est levé (dix minutes) ; PRESIDIO_TIMEOUT_MS le remet à la
+valeur voulue, 4000 pour celle d'origine.
 PGW_TRACES=1 affiche les avertissements de la passerelle. Sans Presidio
 joignable (PRESIDIO_URL, http://127.0.0.1:5002 par défaut), seule la détection
 intégrée est mesurée.
 """
-import ctypes, hashlib, json, os, secrets, socket, subprocess, sys, tempfile, time, urllib.request
+import ctypes, hashlib, json, os, random, secrets, socket, subprocess, sys, tempfile, time, urllib.request
 
 sys.stdout.reconfigure(encoding="utf-8")
 if len(sys.argv) < 3:
@@ -36,9 +39,44 @@ PARAGRAPHES = {
     "contacts": "Joindre Camille Roussel au 06 12 34 56 78 ou à camille.roussel@exemple.fr ; son dossier est "
                 "suivi par Karim Benali (karim.benali@exemple.fr, 04 72 00 00 00), de Nexalia Conseil. ",
 }
-PARAGRAPHE = PARAGRAPHES[os.environ.get("PGW_TEXTE", "noms")]
+PRENOMS = ["Camille", "Karim", "Élodie", "Thomas", "Inès", "Julien", "Fatou", "Hugo", "Léa", "Mathieu", "Sofia",
+           "Antoine", "Nadia", "Bastien", "Clara", "Youssef"]
+NOMS = ["Roussel", "Benali", "Lemoine", "Garnier", "Diallo", "Marchand", "Perrin", "Haddad", "Chevalier",
+        "Fontaine", "Nguyen", "Barbier", "Renaud", "Colin", "Meunier", "Traore"]
+VILLES = ["Lyon", "Bordeaux", "Toulouse", "Nantes", "Lille", "Rennes", "Dijon", "Grenoble", "Angers", "Reims"]
+SOCIETES = ["Nexalia Conseil", "Orvane Logistique", "Belcourt Assurances", "Tessaly Énergie", "Maison Aubrac"]
+PHRASES = [
+    "Madame {a}, domiciliée au {n} rue des Lilas, 690{n} {v}, a pris contact avec notre service le {n} mars.",
+    "Son dossier a été confié à {b}, de {s}, qui la rappellera avant la fin du mois.",
+    "{a} travaille chez {s} depuis 20{n} et habite {v} avec sa famille.",
+    "Le docteur {nb} a reçu M. {na} à {v}, puis l'a adressé à {c} pour un second avis.",
+    "Étaient présents à la réunion du {n} juin : {a}, {b} et {c}.",
+    "Aucune suite n'a été donnée à ce courrier, malgré deux relances.",
+    "Selon {b}, la décision revient à la direction de {s}, installée à {v}.",
+    "Objet : réclamation de {a} au sujet de la facture n° 20{n}-{n}",
+]
+TEXTE = os.environ.get("PGW_TEXTE", "noms")
 EN_CLAIR = [c for c in os.environ.get("PGW_EN_CLAIR", "").split(",") if c]
-NOMS = ["Roussel", "Benali"]
+
+
+def texte_varie(taille):
+    """Un texte fictif d'au moins `taille` caractères, le même à chaque appel."""
+    hasard = random.Random(20261224)
+    personne = lambda: (hasard.choice(PRENOMS), hasard.choice(NOMS))
+    morceaux, longueur, paragraphes = [], 0, 0
+    while longueur < taille:
+        (pa, na), (pb, nb), (pc, nc) = personne(), personne(), personne()
+        valeurs = dict(a=f"{pa} {na}", b=f"{pb} {nb}", c=f"{pc} {nc}", na=na, nb=nb, v=hasard.choice(VILLES),
+                       s=hasard.choice(SOCIETES), n=hasard.randint(10, 28))
+        phrases = [hasard.choice(PHRASES).format(**valeurs) for _ in range(hasard.randint(1, 6))]
+        paragraphe = "".join(p + hasard.choice(["\n", " ", " ", " "]) for p in phrases).rstrip()
+        paragraphes += 1
+        if paragraphes % 25 == 1:
+            paragraphe = f"DOSSIER DE {pa} {na}".upper() + "\n\n" + paragraphe
+        paragraphe += hasard.choice(["\n", "\n\n", "\n\n", "\n\n", "\n\n"])
+        morceaux.append(paragraphe)
+        longueur += len(paragraphe)
+    return "".join(morceaux)
 
 
 def port_libre():
@@ -72,7 +110,10 @@ def memoire_au_plus_haut(processus):
 
 
 def mesurer(binaire, taille):
-    texte = (PARAGRAPHE * (taille // len(PARAGRAPHE) + 1))[:taille]
+    if TEXTE == "varie":
+        texte = texte_varie(taille)[:taille]
+    else:
+        texte = (PARAGRAPHES[TEXTE] * (taille // len(PARAGRAPHES[TEXTE]) + 1))[:taille]
     cle, port = "essai_" + secrets.token_hex(16), port_libre()
     base = f"http://127.0.0.1:{port}"
     environnement = dict(

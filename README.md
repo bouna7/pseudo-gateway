@@ -340,14 +340,27 @@ python essais/detection/long_texte.py target/verif/release/pseudo-gateway 50000 
 ```
 
 Le script lance le binaire sur un port libre et relève, pour chaque taille, la
-durée, la mémoire la plus haute et les noms restés lisibles. Mesure du
-24/12/2026 sur 250 000 caractères chargés en noms : 9,5 s et 18 Mo, dont 9,4 s
-passées à attendre Presidio. Ce temps-là croît plus vite que le texte (1,2 s
-pour 50 000 caractères, 28 s pour 500 000), et **au-delà du délai
-`PRESIDIO_TIMEOUT_MS` (4 s par défaut) la passerelle répond sans lui** : les
-noms et les lieux partent en clair, avec un avertissement au journal. Sur la
-machine de mesure, c'est le cas dès 250 000 caractères. Pour un long document,
-l'envoyer par morceaux ou relever ce délai.
+durée, la mémoire la plus haute et les noms restés lisibles. `PGW_TEXTE=varie`
+prend un texte moins régulier : paragraphes inégaux, lignes repliées, titres en
+capitales.
+
+Un texte de plus de 20 000 caractères est envoyé à Presidio par morceaux,
+coupés de préférence à une ligne vide, sinon à une fin de phrase. Lu d'un seul
+tenant, il coûtait à Presidio un temps qui croît plus vite que le texte (1,2 s
+pour 50 000 caractères, 28 s pour 500 000) et qui dépassait le délai
+`PRESIDIO_TIMEOUT_MS` (4 s par défaut) : la passerelle répondait sans lui, et
+les noms d'un long document partaient en clair. Mesure du 24/12/2026 avec ce
+délai de 4 s, sur un texte chargé en noms : 5,7 s et 18 Mo pour 250 000
+caractères, 23,7 s et 23 Mo pour un million, aucun nom lisible. Sur tous les
+textes essayés, le masquage est le même qu'avec un seul appel.
+
+Le délai vaut désormais pour chaque morceau (0,4 s sur la machine de mesure).
+**Si Presidio cesse de répondre en route, la passerelle répond quand même** :
+les noms déjà trouvés sont masqués dans tout le texte, ceux qui n'apparaissent
+que plus loin partent en clair, et un avertissement au journal dit combien de
+morceaux ont été lus. Un texte qui contient des mots en capitales est lu deux
+fois : 23 s pour 500 000 caractères, et au-delà la requête dépasse
+`REQUEST_TIMEOUT_SECS` (30 s par défaut) et échoue.
 
 Dans un tableau extrait d'un PDF, l'étiquette et la valeur se suivent sur une
 ligne. L'étiquette reste lisible et seule la valeur est jetonnée :
