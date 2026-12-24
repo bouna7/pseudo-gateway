@@ -34,7 +34,9 @@ def lisible(fragment, masque):
     return re.search(r"(?<!\w)" + re.escape(fragment) + r"(?!\w)", sans_jetons, re.IGNORECASE) is not None
 
 
-cas = json.loads((pathlib.Path(__file__).parent / "cas.json").read_text(encoding="utf-8"))
+# PGW_CAS : un autre jeu de cas que cas.json (cas_hors_jeu.json, par exemple).
+FICHIER = os.environ.get("PGW_CAS") or pathlib.Path(__file__).parent / "cas.json"
+cas = json.loads(pathlib.Path(FICHIER).read_text(encoding="utf-8"))
 bilan = {"masqué": 0, "partiel": 0, "en clair": 0, "trop masqué": 0}
 print("| Catégorie | Cas | Verdict | Resté lisible | Texte masqué |")
 print("|---|---|---|---|---|")

@@ -62,6 +62,29 @@ pub async fn analyze(text: &str) -> Result<Vec<PresidioEntity>, reqwest::Error> 
         .await
 }
 
+/// Vrai quand `NER_MOTEUR=integre` : les noms sont cherchés par le modèle
+/// exécuté dans le processus (voir `ner_integre.rs`, essai du 24/12/2026), et
+/// non par Presidio. Tout autre réglage, ou aucun, garde Presidio.
+pub fn moteur_integre() -> bool {
+    std::env::var("NER_MOTEUR").is_ok_and(|m| m.trim().eq_ignore_ascii_case("integre"))
+}
+
+/// Les entités de `text`, par le moteur choisi. Les deux rendent le même
+/// format : la suite du traitement ne sait pas lequel a répondu.
+async fn analyser(text: &str) -> Result<Vec<PresidioEntity>, String> {
+    if moteur_integre() {
+        #[cfg(feature = "ner-integre")]
+        return crate::ner_integre::analyser(text).await;
+        #[cfg(not(feature = "ner-integre"))]
+        return Err("NER_MOTEUR=integre, mais ce binaire a été compilé sans le détecteur \
+                    intégré (cargo build --features ner-integre)"
+            .to_string());
+    }
+    analyze(text)
+        .await
+        .map_err(|e| format!("Presidio injoignable ({}) : {e}", presidio_url()))
+}
+
 /// Texte témoin de la sonde. Un modèle sain en tire une personne et un lieu ;
 /// la détection intégrée de la passerelle ne reconnaîtrait ni l'une ni l'autre.
 const TEMOIN: &str = "Jean Martin habite a Lyon";
@@ -80,13 +103,16 @@ const TEMOIN: &str = "Jean Martin habite a Lyon";
 /// modèle, sans aucun signal. D'où une sonde qui exige une **détection**, pas
 /// seulement une réponse HTTP.
 pub async fn sonde() -> Result<usize, String> {
-    let entities = analyze(TEMOIN)
-        .await
-        .map_err(|e| format!("Presidio injoignable ({}) : {e}", presidio_url()))?;
+    let entities = analyser(TEMOIN).await?;
     let utiles = entities
         .iter()
         .filter(|e| map_type(&e.entity_type).is_some())
         .count();
+    if utiles == 0 && moteur_integre() {
+        return Err("le modèle intégré ne détecte rien sur le texte témoin — \
+                    les noms et les lieux partent en clair"
+            .to_string());
+    }
     if utiles == 0 {
         return Err(format!(
             "Presidio repond mais ne detecte rien sur le texte temoin \
@@ -520,10 +546,10 @@ async fn detecter(text: &str, terms: &mut Vec<crate::pseudonymize::CustomTerm>) 
     let lu = effacement.as_ref().map_or(text, |(t, _)| t.as_str());
     let efface = effacement.as_ref().map(|(_, e)| e.as_slice());
 
-    let entities = match analyze(lu).await {
+    let entities = match analyser(lu).await {
         Ok(e) => ajuster_les_lieux(text, rogner(text, e, efface)),
         Err(e) => {
-            tracing::warn!(error = %e, "NER (Presidio) indisponible — repli regex + termes manuels");
+            tracing::warn!(error = %e, "NER indisponible — repli regex + termes manuels");
             return;
         }
     };
@@ -536,7 +562,13 @@ async fn detecter(text: &str, terms: &mut Vec<crate::pseudonymize::CustomTerm>) 
     let Some(adouci) = adoucir_majuscules(lu) else {
         return;
     };
-    match analyze(&adouci).await {
+    // Le modèle intégré lit les capitales sans aide (« CAMILLE ROUSSEL » sort
+    // en personne) : la seconde passe doublait son temps de calcul sans rien
+    // trouver de plus sur les 74 cas de `essais/detection` (24/12/2026).
+    if moteur_integre() {
+        return;
+    }
+    match analyser(&adouci).await {
         Ok(entities) => {
             let entities = rogner(text, entities, efface);
             let mut noms = noms_en_capitales(text, &entities);

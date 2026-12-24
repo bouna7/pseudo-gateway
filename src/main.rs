@@ -28,6 +28,8 @@ mod exclusions;
 mod extract;
 mod keys;
 mod ner;
+#[cfg(feature = "ner-integre")]
+mod ner_integre;
 mod normalize;
 mod proxy;
 mod pseudonymize;
@@ -638,9 +640,11 @@ async fn main() {
 /// Plusieurs tentatives espacées : Presidio met 20 à 60 s à charger son modèle,
 /// et il démarre en même temps que nous.
 async fn sonde_ner_au_demarrage() {
-    const ATTENTES: [u64; 4] = [15, 30, 60, 60];
+    // Le modèle intégré se charge dans ce processus : rien à attendre, et un
+    // second essai ne trouverait pas un fichier que le premier n'a pas trouvé.
+    let attentes: &[u64] = if ner::moteur_integre() { &[0] } else { &[15, 30, 60, 60] };
     let mut derniere = String::new();
-    for (essai, attente) in ATTENTES.iter().enumerate() {
+    for (essai, attente) in attentes.iter().enumerate() {
         tokio::time::sleep(std::time::Duration::from_secs(*attente)).await;
         match ner::sonde().await {
             Ok(n) => {
