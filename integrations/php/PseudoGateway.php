@@ -84,18 +84,19 @@ final class PseudoGateway
      * @param list<array{type: string, value: string}> $customTerms termes que la
      *   détection automatique ignore, par exemple
      *   `[['type' => 'PROJET', 'value' => 'Horizon']]`
-     * @param list<string> $unmaskedTypes catégories laissées en clair, parmi
+     * @param ?list<string> $unmaskedTypes catégories laissées en clair, parmi
      *   `'COUNTRY'` (pays), `'BANK'` (banques) et `'HOSPITAL'` (hôpitaux et
      *   cliniques). Tout le reste est toujours masqué ; ce qui est listé est
-     *   envoyé tel quel au modèle.
+     *   envoyé tel quel au modèle. Sans lui, le réglage du compte s'applique ;
+     *   `[]` masque tout.
      */
-    public function pseudonymize(string $text, array $customTerms = [], array $unmaskedTypes = []): Pseudonymized
+    public function pseudonymize(string $text, array $customTerms = [], ?array $unmaskedTypes = null): Pseudonymized
     {
         $payload = ['text' => $text];
         if ($customTerms !== []) {
             $payload['custom_terms'] = $customTerms;
         }
-        if ($unmaskedTypes !== []) {
+        if ($unmaskedTypes !== null) {
             $payload['unmasked_types'] = $unmaskedTypes;
         }
         $data = $this->post('/v1/pseudonymize', $payload);

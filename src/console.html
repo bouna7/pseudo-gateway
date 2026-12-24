@@ -46,7 +46,14 @@
   .cle .valeur { display: flex; gap: 8px; align-items: center; }
   .cle input { font-family: ui-monospace, monospace; }
   .badge { font-size: 12px; padding: 2px 8px; border-radius: 999px; background: var(--fond2); }
+  .resume { font-size: 13px; color: var(--texte2); }
   .badge.off { background: #fdeaea; color: #8a1f1f; }
+  .choix { margin-top: 16px; }
+  .choix .titre { font-size: 13px; color: var(--texte2); margin: 0 0 6px; }
+  .choix .cases { display: flex; flex-wrap: wrap; gap: 6px 18px; }
+  .choix label { display: inline-flex; align-items: center; gap: 6px; margin: 0; font-size: 14px; color: inherit; }
+  .choix input { width: auto; margin: 0; }
+  .choix .aide { font-size: 13px; margin: 10px 0 0; }
   .vide { color: var(--texte2); font-style: italic; }
 </style>
 </head>
@@ -105,6 +112,7 @@
           <input id="quota" type="number" min="0" value="10000">
         </div>
       </div>
+      <div id="choix-nouveau"></div>
       <div class="actions">
         <button class="principal" id="btn-creer">Créer le compte et sa clé</button>
       </div>
@@ -224,6 +232,79 @@
     $("nouvelle-cle").prepend(boite);
   }
 
+  // Les seules catégories qui se choisissent (`categories.rs`) ; le reste est
+  // masqué d'office.
+  const DONNEES = [
+    ["Pays", "COUNTRY"],
+    ["Banques", "BANK"],
+    ["Hôpitaux et cliniques", "HOSPITAL"],
+  ];
+
+  // Cases « données à masquer ». Cochée = masquée ; l'API, elle, attend la liste
+  // de ce qui reste en clair : ce que `enClair()` rend.
+  function casesDonnees(dejaEnClair) {
+    const zone = el("div", undefined, "choix");
+    zone.setAttribute("role", "group");
+    zone.setAttribute("aria-label", "Données à masquer");
+    zone.appendChild(el("p", "Données à masquer", "titre"));
+    const cases = el("div", undefined, "cases");
+    const lignes = DONNEES.map(([libelle, type]) => {
+      const label = el("label");
+      const coche = document.createElement("input");
+      coche.type = "checkbox";
+      coche.checked = !dejaEnClair.includes(type);
+      label.append(coche, libelle);
+      cases.appendChild(label);
+      return { libelle, type, coche };
+    });
+    const doffice = el("p", "Toujours masqués : noms de personnes, sociétés, villes et adresses, e-mails, téléphones, IBAN, cartes bancaires, numéros de sécurité sociale.", "aide");
+    const aide = el("p", undefined, "aide");
+    aide.append(
+      el("strong", "Plus vous masquez, moins le modèle a d'éléments pour analyser les données."),
+      " Mais tout ce que vous décochez lui est envoyé en clair.");
+    const alerte = el("div");
+    alerte.setAttribute("role", "status");
+    const signaler = () => {
+      const quoi = lignes.filter((l) => !l.coche.checked).map((l) => l.libelle);
+      alerte.className = quoi.length ? "msg err" : "msg";
+      alerte.textContent = quoi.length ? `Le modèle recevra en clair : ${quoi.join(", ")}.` : "";
+    };
+    cases.onchange = signaler;
+    signaler();
+    zone.append(cases, doffice, aide, alerte);
+    return {
+      zone,
+      enClair: () => lignes.filter((l) => !l.coche.checked).map((l) => l.type),
+    };
+  }
+
+  // Résumé d'une ligne pour la liste des comptes.
+  function resumeDonnees(enClair) {
+    const quoi = DONNEES.filter(([, type]) => enClair.includes(type)).map(([l]) => l);
+    return quoi.length ? `En clair : ${quoi.join(", ")}` : "Tout est masqué";
+  }
+
+  function ligneDonnees(compte) {
+    const tr = el("tr");
+    const td = el("td");
+    td.colSpan = 5;
+    td.style.background = "var(--fond2)";
+    const choix = casesDonnees(compte.unmasked_types);
+    choix.zone.style.marginTop = "0";
+    const actions = el("div", undefined, "actions");
+    const btn = el("button", "Enregistrer", "principal");
+    btn.onclick = () => agir(btn, async () => {
+      await api("PATCH", `/admin/accounts/${compte.id}`, { unmasked_types: choix.enClair() });
+      afficher(`Données à masquer enregistrées pour « ${compte.name} ».`, "info");
+    });
+    const note = el("span", "Vaut dès le prochain appel. Un appel qui précise son propre choix garde la priorité.", "sous");
+    note.style.margin = "0";
+    actions.append(btn, note);
+    td.append(choix.zone, actions);
+    tr.appendChild(td);
+    return tr;
+  }
+
   // Le nom d'un sous-espace est choisi par l'appelant au moment du masquage et
   // n'est inscrit nulle part ailleurs : jusqu'ici il fallait le lire dans les
   // journaux du service. On restitue alors sur l'espace nu du compte, les
@@ -318,6 +399,7 @@
     const nom = el("td");
     nom.appendChild(el("div", compte.name));
     nom.appendChild(el("div", compte.id, "mono sous"));
+    nom.appendChild(el("div", resumeDonnees(compte.unmasked_types), "resume"));
     tr.appendChild(nom);
 
     const limites = el("td");
@@ -372,10 +454,23 @@
         espaces.disabled = false;
       }
     };
+    const donnees = el("button", "Données", "lien");
+    let choix = null;
+    donnees.onclick = () => {
+      effacer();
+      if (choix) {
+        choix.remove();
+        choix = null;
+      } else {
+        choix = ligneDonnees(compte);
+        tr.after(choix);
+      }
+      donnees.setAttribute("aria-expanded", String(!!choix));
+    };
     const bascule = el("button", compte.disabled ? "Réactiver" : "Désactiver", "lien");
     bascule.onclick = () => agir(bascule, () =>
       api("PATCH", `/admin/accounts/${compte.id}`, { disabled: !compte.disabled }));
-    actions.append(nouvelle, espaces, bascule);
+    actions.append(donnees, nouvelle, espaces, bascule);
     tr.appendChild(actions);
     return tr;
   }
@@ -589,6 +684,13 @@
     $("inv-label").value = "";
   });
 
+  let choixNouveau;
+  const reinitialiserChoix = () => {
+    choixNouveau = casesDonnees([]);
+    $("choix-nouveau").replaceChildren(choixNouveau.zone);
+  };
+  reinitialiserChoix();
+
   $("btn-creer").onclick = (ev) => agir(ev.target, async () => {
     const nom = $("nom").value.trim();
     if (!nom) throw new Error("le nom du client est obligatoire");
@@ -596,6 +698,7 @@
       name: nom,
       rate_per_min: Number($("rate").value),
       monthly_quota: Number($("quota").value),
+      unmasked_types: choixNouveau.enClair(),
     };
     const email = $("email").value.trim();
     if (email) corps.email = email;
@@ -603,6 +706,7 @@
     montrerCle(r.account, r.api_key, true);
     $("nom").value = "";
     $("email").value = "";
+    reinitialiserChoix();
   });
 
   // Clé déjà saisie dans cet onglet : on reprend directement.

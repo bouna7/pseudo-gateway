@@ -1444,7 +1444,9 @@ pub async fn relayer(
         })?;
         types.extend(valeur.split(','));
     }
-    let en_clair = TypesEnClair::lire(types)
+    let present = headers.contains_key("x-unmasked-types");
+    let en_clair = principal
+        .types_en_clair(present.then_some(types))
         .map_err(|e| AppError::BadRequest(format!("X-Unmasked-Types : {e}")))?;
 
     let content_type = headers

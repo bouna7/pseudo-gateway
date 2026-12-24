@@ -56,6 +56,7 @@ impl TypesEnClair {
         let mut categories = Vec::new();
         for nom in noms.into_iter().map(str::trim).filter(|n| !n.is_empty()) {
             match Categorie::lire(nom) {
+                Some(c) if categories.contains(&c) => {}
                 Some(c) => categories.push(c),
                 None if TYPES_DETECTES.iter().any(|t| t.eq_ignore_ascii_case(nom)) => {
                     return Err(format!(
@@ -73,6 +74,21 @@ impl TypesEnClair {
             }
         }
         Ok(TypesEnClair(categories))
+    }
+
+    /// Le choix enregistré dans un compte. Un nom que cette version ne connaît
+    /// pas est ignoré, donc masqué : le compte doit rester utilisable.
+    pub fn du_compte(noms: &[String]) -> Self {
+        TypesEnClair(
+            Categorie::TOUTES
+                .into_iter()
+                .filter(|c| noms.iter().any(|n| n == c.nom()))
+                .collect(),
+        )
+    }
+
+    pub fn noms(&self) -> Vec<String> {
+        self.0.iter().map(|c| c.nom().to_string()).collect()
     }
 
     /// Cette valeur détectée est-elle d'une catégorie laissée en clair ?

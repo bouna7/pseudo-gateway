@@ -23,6 +23,12 @@ pub struct CreateAccountReq {
     pub rate_per_min: Option<u32>,
     /// Requêtes par mois (défaut `DEFAULT_MONTHLY_QUOTA`, 0 = illimité).
     pub monthly_quota: Option<u64>,
+    /// Catégories laissées en clair quand l'appel ne précise rien, parmi
+    /// `COUNTRY`, `BANK` et `HOSPITAL` (défaut : tout est masqué). Ce qui est
+    /// listé ici est envoyé tel quel au modèle.
+    #[serde(default)]
+    #[schema(example = json!([]))]
+    pub unmasked_types: Vec<String>,
 }
 
 fn accounts(st: &AppState) -> Result<&Arc<crate::accounts::Accounts>, AppError> {
@@ -239,6 +245,7 @@ pub async fn create_account(
             plan: req.plan,
             rate_per_min: req.rate_per_min,
             monthly_quota: req.monthly_quota,
+            unmasked_types: req.unmasked_types,
         })
         .await?;
     tracing::info!(account = %account.id, "compte créé (admin)");
@@ -275,7 +282,7 @@ pub async fn get_account(
     }))
 }
 
-/// Modifie un compte (offre, limites, désactivation).
+/// Modifie un compte (offre, limites, données masquées, désactivation).
 #[utoipa::path(patch, path = "/admin/accounts/{id}", tag = "admin", security(("admin_key" = [])),
     params(("id" = String, Path, description = "Identifiant du compte")),
     request_body = AccountPatch,

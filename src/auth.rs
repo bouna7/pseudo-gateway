@@ -14,6 +14,7 @@
 use crate::accounts::Account;
 use crate::app::AppState;
 use crate::error::AppError;
+use crate::pseudonymize::TypesEnClair;
 use axum::extract::{Request, State};
 use axum::http::{header, HeaderMap};
 use axum::middleware::Next;
@@ -39,6 +40,19 @@ impl Principal {
         match self {
             Principal::Internal => Ok(requested.unwrap_or(DEFAULT_TENANT).to_string()),
             Principal::Account(a) => a.tenant(requested),
+        }
+    }
+
+    /// Types laissés en clair : ceux que demande l'appel s'il en parle (une
+    /// liste vide veut dire « tout masquer »), sinon ceux du compte.
+    pub fn types_en_clair<'a>(
+        &self,
+        demandes: Option<impl IntoIterator<Item = &'a str>>,
+    ) -> Result<TypesEnClair, String> {
+        match (demandes, self) {
+            (Some(noms), _) => TypesEnClair::lire(noms),
+            (None, Principal::Account(a)) => Ok(TypesEnClair::du_compte(&a.unmasked_types)),
+            (None, Principal::Internal) => Ok(TypesEnClair::default()),
         }
     }
 }

@@ -71,13 +71,14 @@ export class PseudoGateway {
    * @param {{unmaskedTypes?: string[]}} [options] `unmaskedTypes` laisse en clair
    *   les catégories choisies parmi `'COUNTRY'` (pays), `'BANK'` (banques) et
    *   `'HOSPITAL'` (hôpitaux et cliniques). Tout le reste est toujours masqué ;
-   *   ce qui est listé est envoyé tel quel au modèle.
+   *   ce qui est listé est envoyé tel quel au modèle. Sans lui, le réglage du
+   *   compte s'applique ; `[]` masque tout.
    * @returns {Promise<{text: string, tokens: string[], bracketed: string[]}>}
    */
-  async pseudonymize(text, customTerms = [], { unmaskedTypes = [] } = {}) {
+  async pseudonymize(text, customTerms = [], { unmaskedTypes } = {}) {
     const payload = { text };
     if (customTerms.length > 0) payload.custom_terms = customTerms;
-    if (unmaskedTypes.length > 0) payload.unmasked_types = unmaskedTypes;
+    if (unmaskedTypes) payload.unmasked_types = unmaskedTypes;
     const data = await this.#post('/v1/pseudonymize', payload);
     const tokens = data.tokens ?? [];
     return { text: data.text, tokens, bracketed: tokens.map((t) => `[${t}]`) };

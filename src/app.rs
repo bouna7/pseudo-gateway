@@ -537,7 +537,7 @@ mod tests {
             {"role": "user", "content": "Virement de la Banque Populaire SA à marie@exemple.fr"},
             {"role": "tool", "content": r#"{"banque": "Banque Populaire SA", "carte": 4111111111111111}"#}
         ]});
-        let vu = corps_relaye_sauf(state(0), "v1/chat/completions", corps.clone(), "BANK").await;
+        let vu = corps_relaye_sauf(state(0), "v1/chat/completions", corps.clone(), Some("BANK"), json!([])).await;
         assert_eq!(
             vu["messages"][1]["content"],
             "Virement de la Banque Populaire SA à [EMAIL_1]"
@@ -559,6 +559,68 @@ mod tests {
             .unwrap();
         let reponse = app.clone().oneshot(requete).await.unwrap();
         assert_eq!(reponse.status(), StatusCode::BAD_REQUEST);
+    }
+
+    /// Le choix coché dans la console vaut pour tous les appels du compte ;
+    /// un appel qui en parle décide pour lui-même, y compris de tout masquer.
+    #[tokio::test]
+    async fn le_compte_garde_son_choix_de_donnees_a_masquer() {
+        std::env::set_var("PRESIDIO_URL", "http://127.0.0.1:1"); // NER indisponible → regex
+        let app = app(state(0));
+        let admin = Some(("x-admin-key", "admin"));
+        let (s, a) = call(
+            &app,
+            "POST",
+            "/admin/accounts",
+            admin,
+            json!({"name": "A", "unmasked_types": ["banque", "BANK"]}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED);
+        assert_eq!(a["account"]["unmasked_types"], json!(["BANK"]));
+        let chemin = format!("/admin/accounts/{}", a["account"]["id"].as_str().unwrap());
+        let cle = a["api_key"].as_str().unwrap().to_string();
+        let masquer = |corps: Value| {
+            let (app, cle) = (app.clone(), cle.clone());
+            async move {
+                let mut corps = corps;
+                corps["text"] = json!("a@b.co, Banque Populaire SA");
+                let auth = Some(("x-api-key", cle.as_str()));
+                call(&app, "POST", "/v1/pseudonymize", auth, corps).await.1["text"].clone()
+            }
+        };
+        assert_eq!(masquer(json!({})).await, "[EMAIL_1], Banque Populaire SA");
+        assert_eq!(masquer(json!({"unmasked_types": []})).await, "[EMAIL_1], [ORG_1] SA");
+        assert_eq!(masquer(json!({"unmasked_types": ["COUNTRY"]})).await, "[EMAIL_1], [ORG_1] SA");
+
+        // Modifier autre chose n'y touche pas ; un type masqué d'office est refusé.
+        let (_, v) = call(&app, "PATCH", &chemin, admin, json!({"rate_per_min": 0})).await;
+        assert_eq!(v["unmasked_types"], json!(["BANK"]));
+        let (s, _) = call(&app, "PATCH", &chemin, admin, json!({"unmasked_types": ["PERSON"]})).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        let (_, v) = call(&app, "PATCH", &chemin, admin, json!({"unmasked_types": []})).await;
+        assert_eq!(v["unmasked_types"], json!([]));
+        assert_eq!(masquer(json!({})).await, "[EMAIL_1], [ORG_1] SA");
+    }
+
+    #[tokio::test]
+    async fn proxy_suit_le_choix_du_compte_sauf_si_l_appel_en_decide() {
+        let corps = json!({"messages": [{"role": "user", "content": "a@b.co, Banque Populaire SA"}]});
+        for (entete, attendu) in [
+            (None, "[EMAIL_1], Banque Populaire SA"),
+            (Some(""), "[EMAIL_1], [ORG_1] SA"),
+            (Some("COUNTRY"), "[EMAIL_1], [ORG_1] SA"),
+        ] {
+            let vu = corps_relaye_sauf(
+                state(0),
+                "v1/chat/completions",
+                corps.clone(),
+                entete,
+                json!(["BANK"]),
+            )
+            .await;
+            assert_eq!(vu["messages"][1]["content"], attendu, "{entete:?}");
+        }
     }
 
     /// La clé que `gen-keys` écrit dans `.env` porte le préfixe des clés de
@@ -742,11 +804,18 @@ mod tests {
     /// Relaie `corps` vers une fausse API de conversation et renvoie ce que
     /// celle-ci a reçu.
     async fn corps_relaye(st: AppState, chemin: &str, corps: Value) -> Value {
-        corps_relaye_sauf(st, chemin, corps, "").await
+        corps_relaye_sauf(st, chemin, corps, None, json!([])).await
     }
 
-    /// Comme [`corps_relaye`], avec un en-tête `X-Unmasked-Types`.
-    async fn corps_relaye_sauf(st: AppState, chemin: &str, corps: Value, types: &str) -> Value {
+    /// Comme [`corps_relaye`], avec un en-tête `X-Unmasked-Types` et le réglage
+    /// du compte.
+    async fn corps_relaye_sauf(
+        st: AppState,
+        chemin: &str,
+        corps: Value,
+        entete: Option<&str>,
+        du_compte: Value,
+    ) -> Value {
         std::env::set_var("PRESIDIO_URL", "http://127.0.0.1:1"); // NER indisponible → regex
         let vu = Arc::new(std::sync::Mutex::new(None::<String>));
         let note = vu.clone();
@@ -760,13 +829,23 @@ mod tests {
         }))
         .await;
         let app = app(st);
-        let cle = compte(&app).await;
-        let requete = Request::builder()
+        let (_, a) = call(
+            &app,
+            "POST",
+            "/admin/accounts",
+            Some(("x-admin-key", "admin")),
+            json!({"name": "A", "unmasked_types": du_compte}),
+        )
+        .await;
+        let mut requete = Request::builder()
             .method("POST")
             .uri(format!("/proxy/127.0.0.1:{port}/{chemin}"))
             .header("content-type", "application/json")
-            .header("x-api-key", &cle)
-            .header("x-unmasked-types", types)
+            .header("x-api-key", a["api_key"].as_str().unwrap());
+        if let Some(types) = entete {
+            requete = requete.header("x-unmasked-types", types);
+        }
+        let requete = requete
             .body(Body::from(corps.to_string()))
             .unwrap();
         let reponse = app.clone().oneshot(requete).await.unwrap();

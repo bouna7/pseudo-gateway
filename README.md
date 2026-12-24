@@ -374,8 +374,16 @@ le modèle français, voir `integrations/ner/`).
 
 Sans réglage, tout ce qui est détecté est masqué. Trois catégories, et elles
 seules, peuvent être laissées lisibles : elles situent un texte sans désigner
-quelqu'un, et le modèle en a souvent besoin pour répondre. Donnez-les dans
-`unmasked_types`, ou dans l'en-tête `X-Unmasked-Types` par le proxy :
+quelqu'un, et le modèle en a souvent besoin pour répondre. Le choix se fait :
+
+- **pour tous les appels d'un client**, dans la console (`/admin/ui`) : décochez
+  les données à laisser en clair, à la création du compte ou plus tard avec le
+  bouton « Données ». Le changement vaut dès l'appel suivant ;
+- **pour un seul appel**, dans `unmasked_types`, ou dans l'en-tête
+  `X-Unmasked-Types` par le proxy. Ce choix remplace celui du compte ; une liste
+  vide masque tout.
+
+Par exemple :
 
 ```json
 {"text": "Marie Dupont a quitté la France pour le Sénégal.", "unmasked_types": ["COUNTRY"]}

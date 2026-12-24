@@ -7,7 +7,7 @@ use crate::error::AppError;
 use crate::extract::ApiJson;
 use crate::ner;
 use crate::normalize;
-use crate::pseudonymize::{self, CustomTerm, TypesEnClair};
+use crate::pseudonymize::{self, CustomTerm};
 use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Html;
@@ -66,8 +66,8 @@ pub struct PseudoReq {
     #[serde(default)]
     pub custom_terms: Vec<CustomTermDto>,
     /// Catégories à **laisser en clair**, parmi `COUNTRY` (pays), `BANK`
-    /// (banques) et `HOSPITAL` (hôpitaux et cliniques). Absent ou vide : tout
-    /// ce qui est détecté est masqué.
+    /// (banques) et `HOSPITAL` (hôpitaux et cliniques). Absent : le réglage du
+    /// compte, qui masque tout par défaut. Vide (`[]`) : tout est masqué.
     ///
     /// Rien d'autre ne se choisit : noms de personnes, sociétés, villes,
     /// adresses, e-mails, téléphones, IBAN, cartes et numéros de sécurité
@@ -75,7 +75,7 @@ pub struct PseudoReq {
     /// Une valeur de `custom_terms` reste masquée, quelle que soit sa catégorie.
     #[serde(default)]
     #[schema(example = json!(["COUNTRY", "BANK"]))]
-    pub unmasked_types: Vec<String>,
+    pub unmasked_types: Option<Vec<String>>,
     /// Espace de jetons (cloisonnement par client / document). Pour une clé de
     /// compte : 1 à 64 caractères parmi `[A-Za-z0-9._-]`.
     #[serde(default)]
@@ -193,7 +193,8 @@ pub async fn pseudonymize(
     ApiJson(req): ApiJson<PseudoReq>,
 ) -> Result<Json<PseudoResp>, AppError> {
     let tenant = principal.tenant(req.tenant_id.as_deref())?;
-    let en_clair = TypesEnClair::lire(req.unmasked_types.iter().map(String::as_str))
+    let en_clair = principal
+        .types_en_clair(req.unmasked_types.as_ref().map(|t| t.iter().map(String::as_str)))
         .map_err(|e| AppError::BadRequest(format!("unmasked_types : {e}")))?;
 
     // 1) Termes fournis manuellement par l'appelant.
@@ -320,6 +321,7 @@ pub async fn signup(
             plan: None,
             rate_per_min: None,
             monthly_quota: None,
+            unmasked_types: Vec::new(),
         })
         .await?;
     tracing::info!(account = %account.id, "inscription publique");

@@ -91,12 +91,13 @@ class PseudoGateway:
         `unmasked_types` laisse en clair les catégories choisies parmi
         `"COUNTRY"` (pays), `"BANK"` (banques) et `"HOSPITAL"` (hôpitaux et
         cliniques). Tout le reste est toujours masqué ; ce qui est listé est
-        envoyé tel quel au modèle.
+        envoyé tel quel au modèle. Sans lui, le réglage du compte s'applique ;
+        `[]` masque tout.
         """
         payload: dict = {"text": text}
         if custom_terms:
             payload["custom_terms"] = [{"type": t, "value": v} for t, v in custom_terms]
-        if unmasked_types:
+        if unmasked_types is not None:
             payload["unmasked_types"] = unmasked_types
         data = self._post("/v1/pseudonymize", payload)
         return Pseudonymized(text=data["text"], tokens=data.get("tokens", []))

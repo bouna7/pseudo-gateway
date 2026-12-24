@@ -12,6 +12,7 @@
 //! Persistance derrière le trait [`AccountStore`] (mémoire / Redis), comme le coffre.
 
 use crate::error::{AppError, VaultError};
+use crate::pseudonymize::TypesEnClair;
 use async_trait::async_trait;
 use rand::RngCore;
 use redis::aio::ConnectionManager;
@@ -73,6 +74,11 @@ pub struct Account {
     pub disabled: bool,
     pub created_at: u64,
     pub keys: Vec<StoredKey>,
+    /// Catégories laissées en clair (`COUNTRY`, `BANK`, `HOSPITAL`) quand l'appel ne
+    /// précise rien (vide = tout masquer).
+    /// Absent des comptes créés avant la 0.5.29 : ils masquent tout.
+    #[serde(default)]
+    pub unmasked_types: Vec<String>,
 }
 
 impl Account {
@@ -106,6 +112,7 @@ impl Account {
                     created_at: k.created_at,
                 })
                 .collect(),
+            unmasked_types: self.unmasked_types.clone(),
         }
     }
 }
@@ -125,6 +132,9 @@ pub struct AccountView {
     /// Horodatage Unix (secondes).
     pub created_at: u64,
     pub keys: Vec<KeyView>,
+    /// Catégories laissées en clair (`COUNTRY`, `BANK`, `HOSPITAL`) quand l'appel ne
+    /// précise rien (vide = tout masquer).
+    pub unmasked_types: Vec<String>,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -182,6 +192,7 @@ pub struct NewAccount {
     pub plan: Option<String>,
     pub rate_per_min: Option<u32>,
     pub monthly_quota: Option<u64>,
+    pub unmasked_types: Vec<String>,
 }
 
 /// Modification partielle d'un compte (admin).
@@ -192,6 +203,10 @@ pub struct AccountPatch {
     pub rate_per_min: Option<u32>,
     pub monthly_quota: Option<u64>,
     pub disabled: Option<bool>,
+    /// Catégories laissées en clair (`COUNTRY`, `BANK`, `HOSPITAL`) quand l'appel ne
+    /// précise rien. `[]` : tout masquer.
+    #[schema(example = json!(["COUNTRY", "BANK"]))]
+    pub unmasked_types: Option<Vec<String>>,
 }
 
 /// Limites appliquées aux comptes quand elles ne sont pas précisées.
@@ -242,6 +257,12 @@ pub(crate) fn validate_name(name: &str) -> Result<String, AppError> {
         return Err(AppError::BadRequest("name : 1 à 100 caractères".into()));
     }
     Ok(n.to_string())
+}
+
+fn valider_types(types: &[String]) -> Result<Vec<String>, AppError> {
+    TypesEnClair::lire(types.iter().map(String::as_str))
+        .map(|t| t.noms())
+        .map_err(|e| AppError::BadRequest(format!("unmasked_types : {e}")))
 }
 
 pub(crate) fn validate_email(email: Option<String>) -> Result<Option<String>, AppError> {
@@ -332,6 +353,7 @@ impl Accounts {
             disabled: false,
             created_at: now_secs(),
             keys: vec![key.clone()],
+            unmasked_types: valider_types(&new.unmasked_types)?,
         };
         self.store.put(&account).await?;
         self.store.bind_key(&key.hash, &account.id).await?;
@@ -367,6 +389,9 @@ impl Accounts {
         }
         if let Some(d) = patch.disabled {
             a.disabled = d;
+        }
+        if let Some(t) = patch.unmasked_types {
+            a.unmasked_types = valider_types(&t)?;
         }
         self.store.put(&a).await?;
         Ok(a)
@@ -513,6 +538,7 @@ impl Accounts {
             disabled: false,
             created_at: now_secs(),
             keys: vec![stockee.clone()],
+            unmasked_types: Vec::new(),
         };
         self.store.put(&compte).await?;
         self.store.bind_key(&stockee.hash, &compte.id).await?;
@@ -1038,7 +1064,20 @@ mod tests {
             plan: None,
             rate_per_min: None,
             monthly_quota: None,
+            unmasked_types: Vec::new(),
         }
+    }
+
+    /// Un compte enregistré avant ce réglage doit se relire, et tout masquer.
+    #[test]
+    fn un_compte_sans_choix_enregistre_masque_tout() {
+        let ancien = r#"{"id":"acc_1","name":"A","email":null,"plan":"free","rate_per_min":1,
+            "monthly_quota":1,"disabled":false,"created_at":0,"keys":[]}"#;
+        let compte: Account = serde_json::from_str(ancien).unwrap();
+        assert!(compte.unmasked_types.is_empty());
+        // Un type masqué d'office ou inconnu est ignoré, donc masqué.
+        let lu = TypesEnClair::du_compte(&["PERSON".into(), "BANK".into()]);
+        assert_eq!(lu.noms(), ["BANK"]);
     }
 
     #[test]
