@@ -17,6 +17,8 @@
 //! « Dominique », quand c'est un prénom, reste masqué.
 
 use crate::normalize;
+use once_cell::sync::Lazy;
+use regex::Regex;
 
 /// Une catégorie que l'appelant peut laisser en clair.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -147,6 +149,45 @@ const MOTS_D_HOPITAL: &[&str] = &[
 /// Établissements désignés par une expression.
 const EXPRESSIONS_D_HOPITAL: &[&str] = &["ap hp", "centre de sante", "maison de sante"];
 
+/// Les mots qui désignent un établissement, en fin de texte : « CHU de », « la
+/// clinique du », « centre hospitalier universitaire de ». Sur une seule ligne.
+static ETABLISSEMENT_EN_FIN: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(
+        r"(?ix)
+        (?: (?P<det>\w+) [\ \u{a0}\u{202f}]+ | \b )
+        (?P<nom>
+            (?: (?:centre|groupe|groupement|[ée]tablissement|p[ôo]le)[\ \u{a0}\u{202f}]hospitalier
+              | h[ôo]pital | hospices | clinique | polyclinique | maternit[ée] | dispensaire
+              | chu | chr | chru | ehpad | (?:centre|maison)[\ ]de[\ ]sant[ée] )
+            (?: [\ \u{a0}\u{202f}](?:universitaire|r[ée]gional|intercommunal|civils?|priv[ée]e?|public) )*
+            [\ \u{a0}\u{202f}]
+            (?: de[\ ]la[\ ] | de[\ ]l['\u{2019}] | (?:de|du|des)[\ \u{a0}\u{202f}] | d['\u{2019}] )?
+        )$",
+    )
+    .expect("regex des établissements")
+});
+
+/// Où commence, dans `avant`, l'établissement dont le nom suit immédiatement.
+///
+/// Le modèle ne rend souvent que la ville : « Bordeaux » dans « CHU de
+/// Bordeaux ». « Une clinique de Lyon » n'est pas le nom d'un établissement :
+/// la ville y reste une ville.
+pub fn debut_d_hopital(avant: &str) -> Option<usize> {
+    // Les mots cherchés tiennent en bien moins de cent octets.
+    let mut depuis = avant.len().saturating_sub(100);
+    while !avant.is_char_boundary(depuis) {
+        depuis += 1;
+    }
+    let trouve = ETABLISSEMENT_EN_FIN.captures(&avant[depuis..])?;
+    let quelconque = trouve.name("det").is_some_and(|d| {
+        matches!(
+            normalize::base(d.as_str()).as_str(),
+            "un" | "une" | "autre" | "chaque" | "aucun" | "aucune" | "quelle" | "quel"
+        )
+    });
+    trouve.name("nom").filter(|_| !quelconque).map(|nom| depuis + nom.start())
+}
+
 /// Forme sous laquelle une valeur est comparée aux listes : celle de
 /// [`normalize::base`], les traits d'union lus comme des espaces, l'apostrophe
 /// typographique ramenée à la droite, et l'article de tête retiré.
@@ -219,6 +260,27 @@ mod tests {
         ] {
             assert_eq!(de(typ, valeur), attendu, "{typ} « {valeur} »");
         }
+    }
+
+    #[test]
+    fn un_hopital_se_reconnait_a_ce_qui_precede_la_ville() {
+        for (avant, attendu) in [
+            ("Le CHU de ", Some("CHU de ")),
+            ("chu ", Some("chu ")),
+            ("Suivie à l'hôpital d'", Some("hôpital d'")),
+            ("le centre hospitalier universitaire de ", Some("centre hospitalier universitaire de ")),
+            ("Été : la clinique du ", Some("clinique du ")),
+            ("Opérée dans une clinique de ", None),
+            ("La mairie de ", None),
+            ("La clinique à ", None),
+            ("Clinique\n", None),
+            ("Le brochu de ", None),
+        ] {
+            assert_eq!(debut_d_hopital(avant).map(|i| &avant[i..]), attendu, "{avant:?}");
+        }
+        // Loin dans un texte accentué, la fenêtre tombe au milieu d'une lettre.
+        let long = format!("{}le CHU de ", "é".repeat(200));
+        assert_eq!(debut_d_hopital(&long).map(|i| &long[i..]), Some("CHU de "));
     }
 
     /// Un prénom qui est aussi un nom de pays reste une personne.

@@ -105,12 +105,29 @@ impl TypesEnClair {
     /// `[PERSON_1]` ». Sauf s'il figure aussi ailleurs dans le texte : il
     /// désigne alors peut-être quelqu'un, et dans le doute il reste masqué
     /// partout.
+    ///
+    /// De même pour la ville d'un hôpital, que le modèle rend souvent seule :
+    /// « Bordeaux » dans « CHU de Bordeaux ». Jamais pour une personne : « la
+    /// clinique du docteur Roussel » garde son jeton.
     pub fn trier(&self, text: &str, trouves: Vec<CustomTerm>) -> Vec<CustomTerm> {
-        let laissees: Vec<&str> = trouves
+        let mut laissees: Vec<&str> = trouves
             .iter()
             .filter(|t| self.laisse(&t.typ, &t.value))
             .map(|t| t.value.as_str())
             .collect();
+        if self.0.contains(&Categorie::Hopital) {
+            for t in trouves.iter().filter(|t| matches!(t.typ.as_str(), "LOC" | "ORG")) {
+                for (i, valeur) in text.match_indices(t.value.as_str()) {
+                    let fin = i + valeur.len();
+                    let mot_entier = !text[fin..].starts_with(char::is_alphanumeric);
+                    if let Some(debut) =
+                        crate::categories::debut_d_hopital(&text[..i]).filter(|_| mot_entier)
+                    {
+                        laissees.push(&text[debut..fin]);
+                    }
+                }
+            }
+        }
         if laissees.is_empty() {
             return trouves;
         }
@@ -1420,6 +1437,31 @@ mod tests {
             restants("Hôpital Édouard Herriot : M. Édouard Herriot, cousin de Camille Roussel."),
             ["Édouard Herriot", "Camille Roussel"]
         );
+    }
+
+    /// Le modèle ne rend que la ville : elle part avec son hôpital, sauf si elle
+    /// est aussi citée pour elle-même, ou si l'établissement n'est pas nommé.
+    #[test]
+    fn la_ville_d_un_hopital_laisse_en_clair_part_avec_lui() {
+        let restants = |types: &[&str], texte: &str| -> Vec<String> {
+            TypesEnClair::lire(types.iter().copied())
+                .unwrap()
+                .trier(texte, vec![terme("LOC", "Bordeaux"), terme("PERSON", "Roussel")])
+                .into_iter()
+                .map(|t| t.value)
+                .collect()
+        };
+        let hopital = &["HOSPITAL"][..];
+        assert_eq!(restants(hopital, "Roussel est au CHU de Bordeaux."), ["Roussel"]);
+        for texte in [
+            "Roussel travaille au CHU de Bordeaux et habite à Bordeaux.",
+            "Roussel est dans une clinique de Bordeaux.",
+            "Roussel est au CHU de Bordeauxville.",
+        ] {
+            assert_eq!(restants(hopital, texte), ["Bordeaux", "Roussel"], "{texte}");
+        }
+        assert_eq!(restants(&["COUNTRY"], "Roussel, CHU de Bordeaux"), ["Bordeaux", "Roussel"]);
+        assert_eq!(restants(hopital, "Bordeaux, clinique du Roussel"), ["Bordeaux", "Roussel"]);
     }
 
     /// Les formats stricts, les adresses et les termes fournis par l'appelant

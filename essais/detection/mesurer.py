@@ -6,8 +6,9 @@ Chaque cas du fichier cas.json donne un texte et les fragments sensibles qu'il
 contient. Le script envoie le texte à /v1/pseudonymize et relève les fragments
 encore lisibles dans le texte masqué. Un cas peut aussi lister des fragments
 qui doivent rester lisibles (« lisibles ») : une étiquette ou un métier pris
-pour un nom ne fuient pas, mais le modèle ne sait plus ce qu'il lit. Aucune donnée réelle : les noms et les
-adresses sont inventés. Utiliser un espace de jetons jetable (PGW_TENANT).
+pour un nom ne fuient pas, mais le modèle ne sait plus ce qu'il lit. « en_clair »
+donne les catégories à laisser lisibles (COUNTRY, BANK, HOSPITAL). Aucune donnée
+réelle : les noms et les adresses sont inventés. Utiliser un espace de jetons jetable (PGW_TENANT).
 """
 import json, os, pathlib, re, sys, urllib.request
 
@@ -17,10 +18,10 @@ CLE = os.environ.get("PGW_KEY") or sys.exit("PGW_KEY manquante (variable d'envir
 ESPACE = os.environ.get("PGW_TENANT", "essai-detection")
 
 
-def masquer(texte):
+def masquer(texte, en_clair):
     requete = urllib.request.Request(
         URL + "/v1/pseudonymize",
-        data=json.dumps({"text": texte, "tenant_id": ESPACE}).encode(),
+        data=json.dumps({"text": texte, "tenant_id": ESPACE, "unmasked_types": en_clair}).encode(),
         headers={"Content-Type": "application/json", "X-Api-Key": CLE},
     )
     with urllib.request.urlopen(requete, timeout=60) as reponse:
@@ -38,7 +39,7 @@ bilan = {"masqué": 0, "partiel": 0, "en clair": 0, "trop masqué": 0}
 print("| Catégorie | Cas | Verdict | Resté lisible | Texte masqué |")
 print("|---|---|---|---|---|")
 for c in cas:
-    masque = masquer(c["texte"])
+    masque = masquer(c["texte"], c.get("en_clair", []))
     restes = [f for f in c["sensibles"] if lisible(f, masque)]
     perdus = [f for f in c.get("lisibles", []) if not lisible(f, masque)]
     if restes:

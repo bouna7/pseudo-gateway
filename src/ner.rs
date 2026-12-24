@@ -387,6 +387,84 @@ fn rogner(
     sortie
 }
 
+/// Redresse les bords d'un lieu ou d'une organisation que le modèle a coupé sur
+/// une préposition. Mesuré le 24/12/2026.
+///
+/// - « L'hôpital de Lyon » sort en « hôpital de » : le nom de la ville, juste
+///   après, n'était dans aucune entité et partait en clair. Le mot capitalisé
+///   qui suit rejoint la valeur ; s'il appartient déjà à une autre entité, c'est
+///   la préposition qui est rendue au texte.
+/// - « Il rentre de France » sort en « de France » : le pays n'était plus
+///   reconnu comme tel, et recevait un autre jeton que « France ».
+fn ajuster_les_lieux(text: &str, mut entities: Vec<PresidioEntity>) -> Vec<PresidioEntity> {
+    let chars: Vec<char> = text.chars().collect();
+    let bornes: Vec<(usize, usize)> = entities.iter().map(|e| (e.start, e.end)).collect();
+    let commence_par = |i: usize, mot: &str| {
+        let mot: Vec<char> = mot.chars().collect();
+        chars.get(i..i + mot.len()) == Some(&mot[..])
+    };
+    let capitale = |i: usize| chars.get(i).is_some_and(|c| c.is_uppercase());
+    for e in &mut entities {
+        let typ = map_type(&e.entity_type);
+        if !matches!(typ, Some("LOC" | "ORG")) || e.end > chars.len() {
+            continue;
+        }
+        let queue = [" de", " du", " des", " d'", " d\u{2019}"].into_iter().find_map(|p| {
+            let n = p.chars().count();
+            (e.end > e.start + n && commence_par(e.end - n, p)).then_some(n)
+        });
+        if let Some(n) = queue {
+            let colle = matches!(chars[e.end - 1], '\'' | '\u{2019}');
+            let suite = if colle { e.end } else { e.end + 1 };
+            let separe = colle || chars.get(e.end).is_some_and(|c| c.is_whitespace());
+            if separe && capitale(suite) {
+                if bornes.iter().any(|&(d, f)| d <= suite && suite < f) {
+                    e.end -= n;
+                } else {
+                    e.end = fin_du_nom_propre(&chars, suite);
+                }
+            }
+        }
+        if typ == Some("LOC") {
+            for p in ["de ", "du ", "d'", "d\u{2019}"] {
+                let apres = e.start + p.chars().count();
+                if apres < e.end
+                    && commence_par(e.start, p)
+                    && (capitale(apres) || commence_par(apres, "la ") || commence_par(apres, "l'"))
+                {
+                    e.start = apres;
+                    break;
+                }
+            }
+        }
+    }
+    entities
+}
+
+/// Fin du nom propre qui commence en `debut` : un mot, traits d'union et
+/// apostrophes compris, et le suivant après « La », « Le », « Saint »…
+fn fin_du_nom_propre(chars: &[char], debut: usize) -> usize {
+    let mut i = debut;
+    loop {
+        let mot = i;
+        while i < chars.len()
+            && (chars[i].is_alphanumeric()
+                || (matches!(chars[i], '-' | '\'' | '\u{2019}')
+                    && chars.get(i + 1).is_some_and(|c| c.is_alphanumeric())))
+        {
+            i += 1;
+        }
+        let lu: String = chars[mot..i].iter().collect();
+        let continue_ = matches!(lu.as_str(), "La" | "Le" | "Les" | "Saint" | "Sainte")
+            && chars.get(i) == Some(&' ')
+            && chars.get(i + 1).is_some_and(|c| c.is_uppercase());
+        if !continue_ {
+            return i;
+        }
+        i += 1;
+    }
+}
+
 /// Ajoute à `terms` ce que la détection automatique trouve dans `text`.
 ///
 /// **Best effort assumé** : si Presidio est absent ou en panne, on continue avec
@@ -425,7 +503,7 @@ async fn detecter(text: &str, terms: &mut Vec<crate::pseudonymize::CustomTerm>) 
     let efface = effacement.as_ref().map(|(_, e)| e.as_slice());
 
     let entities = match analyze(lu).await {
-        Ok(e) => rogner(text, e, efface),
+        Ok(e) => ajuster_les_lieux(text, rogner(text, e, efface)),
         Err(e) => {
             tracing::warn!(error = %e, "NER (Presidio) indisponible — repli regex + termes manuels");
             return;
@@ -833,6 +911,49 @@ mod tests {
             end,
             score: 0.85,
         }
+    }
+
+    #[test]
+    fn un_lieu_coupe_sur_une_preposition_est_redresse() {
+        let lu = |texte: &str, morceaux: &[(&str, &str)]| -> Vec<String> {
+            let entites = morceaux
+                .iter()
+                .map(|(typ, m)| {
+                    let debut = texte[..texte.find(m).unwrap()].chars().count();
+                    entite(typ, debut, debut + m.chars().count())
+                })
+                .collect();
+            ajuster_les_lieux(texte, entites)
+                .iter()
+                .map(|e| char_slice(texte, e.start, e.end).unwrap())
+                .collect()
+        };
+        for (texte, rendu, attendu) in [
+            // La ville laissée dehors rejoint la valeur.
+            ("L'hôpital de Lyon a répondu.", "hôpital de", "hôpital de Lyon"),
+            ("L'hôpital de La Rochelle a répondu.", "hôpital de", "hôpital de La Rochelle"),
+            ("L'hôpital de Saint-Étienne.", "hôpital de", "hôpital de Saint-Étienne"),
+            ("L'hôpital d'Évreux, hier.", "hôpital d'", "hôpital d'Évreux"),
+            ("L'hôpital de jour est plein.", "hôpital de", "hôpital de"),
+            ("Il est à l'hôpital de", "hôpital de", "hôpital de"),
+            // La préposition de tête est rendue au texte.
+            ("Il rentre de France demain.", "de France", "France"),
+            ("Il rentre d'Italie.", "d'Italie", "Italie"),
+            ("Il rentre de la Réunion.", "de la Réunion", "la Réunion"),
+            ("Il vit à Denver.", "Denver", "Denver"),
+        ] {
+            assert_eq!(lu(texte, &[("LOCATION", rendu)]), [attendu], "{texte}");
+        }
+        // Le nom qui suit est déjà pris par une autre entité : il lui reste.
+        assert_eq!(
+            lu(
+                "L'hôpital de Camille Roussel.",
+                &[("LOCATION", "hôpital de"), ("PERSON", "Camille Roussel")]
+            ),
+            ["hôpital", "Camille Roussel"]
+        );
+        // Une personne n'est jamais retouchée.
+        assert_eq!(lu("Il cite de Gaulle.", &[("PERSON", "de Gaulle")]), ["de Gaulle"]);
     }
 
     #[test]

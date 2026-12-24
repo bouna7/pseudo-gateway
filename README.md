@@ -408,8 +408,10 @@ IBAN, cartes bancaires, numéros de sécurité sociale.
 - **Vos `custom_terms` restent masqués**, même s'ils nomment un pays, une
   banque ou un hôpital.
 - **Un établissement laissé lisible l'est en entier** : « Hôpital Édouard
-  Herriot » ne devient pas « Hôpital `[PERSON_1]` ». Si ce nom figure aussi
-  ailleurs dans le texte, il reste masqué partout.
+  Herriot » ne devient pas « Hôpital `[PERSON_1]` », ni « CHU de Bordeaux »
+  « CHU de `[LOC_1]` ». Si ce nom ou cette ville figure aussi ailleurs dans le
+  texte, il reste masqué partout. « Une clinique de Lyon » ne nomme pas un
+  établissement : la ville y reste masquée.
 - **Une valeur est rangée par son nom**, d'après des listes et des mots-clés
   (`src/categories.rs`) : une banque ou une clinique au nom inhabituel reste
   masquée. Un prénom qui est aussi un pays (« France », « Irlande ») reste
