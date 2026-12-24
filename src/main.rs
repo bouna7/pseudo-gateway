@@ -163,6 +163,9 @@ USAGE :
   pseudo-gateway gen-keys   affiche des secrets neufs, prêts à coller dans .env
                             (dont PGW_KEY=pgw_…, votre clé d'API)
   pseudo-gateway --version  affiche la version
+  pseudo-gateway telecharger-modele
+                            pose et vérifie le modèle du détecteur de noms intégré
+                            (installation sans Docker : NER_MOTEUR=integre)
 
 Variables principales : PSEUDO_KEY_1, PSEUDO_INDEX_KEY, VAULT_STORE, REDIS_URL,
 PGW_KEY, GATEWAY_API_KEY, ADMIN_API_KEY, PUBLIC_SIGNUP, CORS_ALLOWED_ORIGINS,
@@ -375,8 +378,30 @@ mod tests {
     }
 }
 
+/// `pseudo-gateway telecharger-modele`. Lit le `.env` d'abord : `NER_MODELE_DIR`
+/// y dit où la passerelle cherchera le modèle.
+async fn telecharger_modele() -> ! {
+    dotenvy::dotenv().ok();
+    #[cfg(feature = "ner-integre")]
+    let resultat = ner_integre::telecharger().await;
+    #[cfg(not(feature = "ner-integre"))]
+    let resultat: Result<(), String> = Err("ce programme ne contient pas le détecteur de \
+        noms intégré : prendre le binaire qui le porte, ou compiler avec --features ner-integre"
+        .to_string());
+    match resultat {
+        Ok(()) => std::process::exit(0),
+        Err(e) => {
+            eprintln!("Échec : {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() {
+    if std::env::args().nth(1).as_deref() == Some("telecharger-modele") {
+        telecharger_modele().await;
+    }
     if run_command() {
         return;
     }
@@ -406,6 +431,17 @@ async fn main() {
         env_flag("ALLOW_INSECURE"),
     ) {
         fail("démarrage refusé", msg);
+    }
+    // Moteur de détection des noms : un réglage inconnu, ou un modèle intégré
+    // absent, abîmé ou muet, arrête tout ici. Démarrer quand même, ce serait
+    // masquer les e-mails et laisser partir les noms sans que rien ne le dise.
+    if let Err(msg) = ner::verifier_au_demarrage().await {
+        fail("démarrage refusé", msg);
+    }
+    if ner::moteur_integre() {
+        tracing::info!(
+            "détection automatique opérationnelle (noms, lieux, organisations) : modèle intégré"
+        );
     }
 
     // Choix du backend : VAULT_STORE=redis pour la persistance, sinon mémoire.
@@ -616,7 +652,10 @@ async fn main() {
         version = env!("CARGO_PKG_VERSION"),
         "Passerelle de pseudonymisation prête sur http://{addr}"
     );
-    tokio::spawn(sonde_ner_au_demarrage());
+    // Le modèle intégré a déjà été vérifié, avant l'ouverture du port.
+    if !ner::moteur_integre() {
+        tokio::spawn(sonde_ner_au_demarrage());
+    }
     if let Err(e) = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
@@ -640,11 +679,9 @@ async fn main() {
 /// Plusieurs tentatives espacées : Presidio met 20 à 60 s à charger son modèle,
 /// et il démarre en même temps que nous.
 async fn sonde_ner_au_demarrage() {
-    // Le modèle intégré se charge dans ce processus : rien à attendre, et un
-    // second essai ne trouverait pas un fichier que le premier n'a pas trouvé.
-    let attentes: &[u64] = if ner::moteur_integre() { &[0] } else { &[15, 30, 60, 60] };
+    const ATTENTES: [u64; 4] = [15, 30, 60, 60];
     let mut derniere = String::new();
-    for (essai, attente) in attentes.iter().enumerate() {
+    for (essai, attente) in ATTENTES.iter().enumerate() {
         tokio::time::sleep(std::time::Duration::from_secs(*attente)).await;
         match ner::sonde().await {
             Ok(n) => {

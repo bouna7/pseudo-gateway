@@ -1,25 +1,29 @@
-//! Détecteur de noms intégré au binaire — ESSAI du 24/12/2026.
+//! Détecteur de noms intégré au binaire (option `ner-integre`, 24/12/2026).
 //!
 //! Remplace l'appel à Presidio par un modèle exécuté dans le processus : un
 //! client qui installe le programme seul, sans Docker ni Python, garde ainsi la
 //! détection des personnes, des lieux et des organisations.
 //!
 //! - Modèle : `cmarkea/distilcamembert-base-ner` (licence MIT), exporté en ONNX.
-//!   Il reste un fichier à côté du binaire, jamais compilé dedans.
+//!   270 Mo : il reste un fichier à côté du binaire, jamais compilé dedans.
+//!   `pseudo-gateway telecharger-modele` le pose et vérifie son empreinte.
 //! - Moteur : `tract` (Rust pur, aucune bibliothèque système à lier).
-//! - Découpage en jetons : crate `tokenizers`, fichier `tokenizer.json`.
+//! - Découpage en jetons : crate `tokenizers`. Le vocabulaire (2,4 Mo) est dans
+//!   le binaire : voir `modele-ner/LISEZMOI.md`.
 //!
 //! Réglages :
 //!   NER_MOTEUR=integre   active ce détecteur (défaut : Presidio)
-//!   NER_MODELE_DIR       dossier contenant `model.onnx` et `tokenizer.json`
+//!   NER_MODELE_DIR       dossier contenant `model.onnx`
 //!                        (défaut : `modele-ner` à côté du binaire)
 //!   NER_SEUIL            confiance minimale d'une entité (défaut 0.5)
+//!   NER_FILS             cœurs employés pour un long texte (défaut : tous)
+//!   NER_MODELE_URL       autre adresse de téléchargement du même fichier
 //!
 //! Le détecteur rend les mêmes entités que Presidio (`PERSON`, `LOCATION`,
 //! `ORGANIZATION`, positions en caractères) : tout ce qui suit dans `ner.rs`
 //! — rognage, exclusions, noms de famille — s'applique à l'identique.
 
-use crate::ner::PresidioEntity;
+use crate::ner::{Echec, PresidioEntity};
 use once_cell::sync::OnceCell;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -79,18 +83,61 @@ fn seuil() -> f32 {
         .unwrap_or(0.5)
 }
 
+/// Cœurs employés pour un long texte : `NER_FILS`, sinon tous ceux de la machine.
+fn fils() -> usize {
+    std::env::var("NER_FILS")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
+}
+
+/// Temps laissé au modèle pour lire un texte : `NER_DELAI_S`, sinon dix
+/// secondes de moins que `REQUEST_TIMEOUT_SECS` (30 par défaut, donc 20).
+///
+/// Le modèle lit environ mille jetons par seconde et par cœur : un gros
+/// document dépasse le délai d'une requête (mesuré le 24/12/2026, voir
+/// `essais/detection/longs_documents.py`). Sans cette limite, l'appelant
+/// recevait une coupure muette pendant que le calcul continuait pour rien.
+fn delai() -> std::time::Duration {
+    let lire = |nom: &str| std::env::var(nom).ok().and_then(|s| s.trim().parse::<u64>().ok());
+    let secondes = lire("NER_DELAI_S")
+        .filter(|s| *s > 0)
+        .unwrap_or_else(|| lire("REQUEST_TIMEOUT_SECS").unwrap_or(30).saturating_sub(10).max(5));
+    std::time::Duration::from_secs(secondes)
+}
+
+/// Le vocabulaire du modèle, régénéré depuis son dépôt d'origine (licence MIT)
+/// par `modele-ner/generer_vocabulaire.py`. Dans le binaire : un fichier de
+/// moins à poser, et aucun moyen de l'apparier au mauvais modèle.
+const VOCABULAIRE: &str = include_str!("../modele-ner/tokenizer.json");
+
 fn charger() -> Result<Modele, String> {
     let dossier = dossier();
     let depuis = std::time::Instant::now();
     let chemin = dossier.join("model.onnx");
+    if !chemin.is_file() {
+        return Err(format!(
+            "modèle de détection des noms absent : {} n'existe pas. Lancer \
+             « pseudo-gateway telecharger-modele », ou poser le fichier dans ce \
+             dossier (réglage NER_MODELE_DIR)",
+            chemin.display()
+        ));
+    }
     let plan = tract_onnx::onnx()
         .model_for_path(&chemin)
         .and_then(|m| m.into_optimized())
         .and_then(|m| m.into_runnable())
-        .map_err(|e| format!("modèle NER illisible ({}) : {e}", chemin.display()))?;
-    let chemin = dossier.join("tokenizer.json");
-    let tokenizer = tokenizers::Tokenizer::from_file(&chemin)
-        .map_err(|e| format!("tokenizer illisible ({}) : {e}", chemin.display()))?;
+        .map_err(|e| {
+            format!(
+                "modèle de détection des noms illisible ({}), fichier abîmé ou incomplet : \
+                 relancer « pseudo-gateway telecharger-modele ». Détail : {e}",
+                chemin.display()
+            )
+        })?;
+    let tokenizer = VOCABULAIRE
+        .parse::<tokenizers::Tokenizer>()
+        .map_err(|e| format!("vocabulaire du modèle illisible : {e}"))?;
     let id = |jeton: &str| {
         tokenizer
             .token_to_id(jeton)
@@ -115,22 +162,133 @@ fn modele() -> Result<&'static Modele, String> {
     MODELE.get_or_init(charger).as_ref().map_err(Clone::clone)
 }
 
+/// Où prendre `model.onnx` : le dépôt du modèle, à une révision figée. Le
+/// fichier ne peut donc pas changer sous nos pieds, et son empreinte est
+/// vérifiée quoi qu'il arrive — y compris quand `NER_MODELE_URL` désigne une
+/// copie hébergée ailleurs.
+const MODELE_URL: &str = "https://huggingface.co/cmarkea/distilcamembert-base-ner/resolve/\
+                          e539d952f70088b450c300c28ba455da87f2dc4b/model.onnx";
+const MODELE_SHA256: &str = "666ce15c968ca49874d2449aa9b83164dbb1126090d012dda7c35b2ef3672e1d";
+const MODELE_OCTETS: u64 = 270_089_674;
+
+/// Empreinte SHA-256 d'un fichier, lu par morceaux.
+fn empreinte(chemin: &std::path::Path) -> std::io::Result<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut fichier = std::fs::File::open(chemin)?;
+    let mut calcul = Sha256::new();
+    let mut tampon = vec![0u8; 1 << 20];
+    loop {
+        let lus = fichier.read(&mut tampon)?;
+        if lus == 0 {
+            return Ok(hex::encode(calcul.finalize()));
+        }
+        calcul.update(&tampon[..lus]);
+    }
+}
+
+/// `pseudo-gateway telecharger-modele` : pose `model.onnx` dans [`dossier`],
+/// vérifie son empreinte, puis le charge et lui fait lire le texte témoin.
+///
+/// Un fichier déjà présent et intact n'est pas retéléchargé : la commande sert
+/// aussi à vérifier un modèle copié à la main (poste sans accès à Internet).
+/// Le téléchargement s'écrit dans un fichier provisoire, renommé seulement une
+/// fois l'empreinte vérifiée : une coupure ne laisse jamais un `model.onnx`
+/// tronqué que la passerelle tenterait de charger.
+pub async fn telecharger() -> Result<(), String> {
+    use futures_util::StreamExt;
+    use sha2::{Digest, Sha256};
+    use std::io::Write;
+
+    let dossier = dossier();
+    let chemin = dossier.join("model.onnx");
+    let lisible = |e: std::io::Error, quoi: &std::path::Path| format!("{} : {e}", quoi.display());
+    if chemin.is_file() {
+        println!("Modèle déjà présent : {}", chemin.display());
+        println!("Vérification de son empreinte…");
+        if empreinte(&chemin).map_err(|e| lisible(e, &chemin))? == MODELE_SHA256 {
+            println!("Empreinte correcte.");
+            return verifier().await;
+        }
+        println!("Empreinte incorrecte : fichier abîmé ou autre modèle. Nouveau téléchargement.");
+    }
+    std::fs::create_dir_all(&dossier).map_err(|e| lisible(e, &dossier))?;
+    let url = std::env::var("NER_MODELE_URL")
+        .ok()
+        .filter(|u| !u.trim().is_empty())
+        .unwrap_or_else(|| MODELE_URL.to_string());
+    println!("Téléchargement du modèle ({} Mo)", MODELE_OCTETS / 1_000_000);
+    println!("  depuis {url}");
+    println!("  vers   {}", chemin.display());
+    let client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(30))
+        .build()
+        .map_err(|e| format!("client HTTP : {e}"))?;
+    let reponse = client
+        .get(&url)
+        .send()
+        .await
+        .and_then(|r| r.error_for_status())
+        .map_err(|e| format!("téléchargement impossible : {e}"))?;
+    let provisoire = dossier.join("model.onnx.partiel");
+    let mut fichier = std::fs::File::create(&provisoire).map_err(|e| lisible(e, &provisoire))?;
+    let mut calcul = Sha256::new();
+    let (mut recus, mut palier) = (0u64, 0u64);
+    let mut flux = reponse.bytes_stream();
+    while let Some(morceau) = flux.next().await {
+        let morceau = morceau.map_err(|e| format!("téléchargement interrompu : {e}"))?;
+        fichier.write_all(&morceau).map_err(|e| lisible(e, &provisoire))?;
+        calcul.update(&morceau);
+        recus += morceau.len() as u64;
+        if recus * 10 / MODELE_OCTETS > palier {
+            palier = recus * 10 / MODELE_OCTETS;
+            println!("  {} %", (palier * 10).min(100));
+        }
+    }
+    fichier.flush().map_err(|e| lisible(e, &provisoire))?;
+    drop(fichier);
+    let obtenue = hex::encode(calcul.finalize());
+    if obtenue != MODELE_SHA256 {
+        let _ = std::fs::remove_file(&provisoire);
+        return Err(format!(
+            "empreinte incorrecte ({recus} octets reçus, {MODELE_OCTETS} attendus) : le fichier \
+             a été écarté. Attendue {MODELE_SHA256}, obtenue {obtenue}"
+        ));
+    }
+    std::fs::rename(&provisoire, &chemin).map_err(|e| lisible(e, &chemin))?;
+    println!("Empreinte correcte.");
+    verifier().await
+}
+
+/// Charge le modèle et lui fait lire le texte témoin.
+async fn verifier() -> Result<(), String> {
+    let entites = analyser(crate::ner::TEMOIN).await.map_err(|e| e.to_string())?;
+    let a = |typ: &str| entites.iter().any(|e| e.entity_type == typ);
+    if !a("PERSON") || !a("LOCATION") {
+        return Err("le modèle se charge mais ne reconnaît pas le texte témoin".to_string());
+    }
+    println!("Le modèle détecte les noms : prêt. Réglage à poser : NER_MOTEUR=integre");
+    Ok(())
+}
+
 /// Les entités de `text`, au format de Presidio. Le calcul occupe un cœur
 /// pendant quelques dizaines de millisecondes : il part sur un fil dédié pour
 /// ne pas figer les autres requêtes.
-pub async fn analyser(text: &str) -> Result<Vec<PresidioEntity>, String> {
+pub async fn analyser(text: &str) -> Result<Vec<PresidioEntity>, Echec> {
     let texte = text.to_string();
-    tokio::task::spawn_blocking(move || modele()?.analyser(&texte))
+    tokio::task::spawn_blocking(move || modele().map_err(Echec::Indisponible)?.analyser(&texte))
         .await
-        .map_err(|e| format!("le détecteur intégré s'est arrêté : {e}"))?
+        .map_err(|e| Echec::Indisponible(format!("le détecteur intégré s'est arrêté : {e}")))?
 }
 
 impl Modele {
-    fn analyser(&self, texte: &str) -> Result<Vec<PresidioEntity>, String> {
+    fn analyser(&self, texte: &str) -> Result<Vec<PresidioEntity>, Echec> {
+        let depuis = std::time::Instant::now();
+        let delai = delai();
         let lu = self
             .tokenizer
             .encode_char_offsets(texte, false)
-            .map_err(|e| format!("découpage en jetons : {e}"))?;
+            .map_err(|e| Echec::Indisponible(format!("découpage en jetons : {e}")))?;
         let ids = lu.get_ids();
         if ids.is_empty() {
             return Ok(Vec::new());
@@ -148,9 +306,7 @@ impl Modele {
         // Un long document fait des dizaines de fenêtres, d'environ 0,4 s
         // chacune : elles sont réparties sur les cœurs de la machine. Mesuré le
         // 24/12/2026 sur 44 000 caractères : 14 s sur un cœur.
-        let fils = std::thread::available_parallelism()
-            .map_or(1, |n| n.get())
-            .min(fenetres.len());
+        let fils = fils().min(fenetres.len());
         let rendus: Vec<(usize, Result<Vec<[f32; 5]>, String>)> = std::thread::scope(|s| {
             let fenetres = &fenetres;
             let lots: Vec<_> = (0..fils)
@@ -158,6 +314,8 @@ impl Modele {
                     s.spawn(move || {
                         (f..fenetres.len())
                             .step_by(fils)
+                            // Délai passé : on s'arrête là, le texte sera refusé.
+                            .take_while(|_| depuis.elapsed() < delai)
                             .map(|i| (i, self.fenetre(&ids[fenetres[i].0..fenetres[i].1])))
                             .collect::<Vec<_>>()
                     })
@@ -165,20 +323,51 @@ impl Modele {
                 .collect();
             lots.into_iter().flat_map(|l| l.join().unwrap_or_default()).collect()
         });
+        if rendus.len() != fenetres.len() && depuis.elapsed() >= delai {
+            let caracteres = texte.chars().count();
+            // Ce qui a tenu dans le délai, avec un quart de marge, au millier près.
+            let conseil = (caracteres * rendus.len() / fenetres.len() * 3 / 4 / 1000).max(1) * 1000;
+            return Err(Echec::TropLong(format!(
+                "texte trop long pour le détecteur de noms intégré : {} % de ses {caracteres} \
+                 caractères lus en {} s, rien n'a été transmis. Envoyer le texte en morceaux \
+                 d'au plus {conseil} caractères, ou relever NER_DELAI_S et REQUEST_TIMEOUT_SECS",
+                rendus.len() * 100 / fenetres.len(),
+                delai.as_secs()
+            )));
+        }
         if rendus.len() != fenetres.len() {
-            return Err("un fil du détecteur intégré s'est arrêté".to_string());
+            return Err(Echec::Indisponible("un fil du détecteur intégré s'est arrêté".to_string()));
         }
         let mut probas: Vec<[f32; 5]> = vec![[0.0; 5]; ids.len()];
         for (i, rendu) in rendus {
             let (depart, bout) = fenetres[i];
-            let rendu = rendu?;
+            let rendu = rendu.map_err(Echec::Indisponible)?;
             // Bords de la zone gardée : la moitié du recouvrement de chaque côté.
             let de = if i == 0 { depart } else { depart + RECOUVREMENT / 2 };
             let a = if i + 1 == fenetres.len() { bout } else { bout - RECOUVREMENT / 2 };
             probas[de..a].copy_from_slice(&rendu[de - depart..a - depart]);
         }
         let chars: Vec<char> = texte.chars().collect();
-        Ok(regrouper(&chars, lu.get_offsets(), &probas, seuil()))
+        // « ▁ » seul marque une espace devant un mot que le vocabulaire ne
+        // connaît pas d'un bloc (« ▁ » + « 69 » + « 003 ») : il n'a pas de
+        // lettre à lui, et sa position est celle du mot qui le suit.
+        let positions: Vec<(usize, usize)> = lu
+            .get_offsets()
+            .iter()
+            .zip(lu.get_tokens())
+            .map(|(&p, jeton)| if jeton == "\u{2581}" { (0, 0) } else { p })
+            .collect();
+        let entites = regrouper(&chars, &positions, &probas, seuil());
+        // Des nombres seulement : jamais le texte ni une valeur trouvée.
+        tracing::debug!(
+            jetons = ids.len(),
+            fenetres = fenetres.len(),
+            fils,
+            entites = entites.len(),
+            ms = depuis.elapsed().as_millis() as u64,
+            "texte lu par le modèle intégré"
+        );
+        Ok(entites)
     }
 
     /// Probabilité de chaque étiquette pour chaque jeton d'une fenêtre.

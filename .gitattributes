@@ -1,2 +1,4 @@
 # Les scripts shell doivent garder des fins de ligne LF, même extraits sous Windows.
 *.sh text eol=lf
+# Fichier produit par un script : identique octet pour octet sur tous les systèmes.
+modele-ner/tokenizer.json text eol=lf

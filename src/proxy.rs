@@ -687,7 +687,7 @@ fn masquer_champ<'a>(
         }
         lu.push_str(&texte[dernier..]);
         let mut trouves: Vec<CustomTerm> = Vec::new();
-        ner::enrichir(&lu, &mut trouves, en_clair).await;
+        ner::enrichir(&lu, &mut trouves, en_clair).await?;
         // Un nom relevé à cheval sur deux chaînes n'existe dans aucune : on en
         // garde les morceaux, de part et d'autre des guillemets, qui s'y
         // trouvent.
@@ -823,7 +823,7 @@ async fn masquer_texte(
     en_clair: &TypesEnClair,
 ) -> Result<String, AppError> {
     let mut terms: Vec<CustomTerm> = Vec::new();
-    ner::enrichir(texte, &mut terms, en_clair).await;
+    ner::enrichir(texte, &mut terms, en_clair).await?;
     let (masque, _) = st.vault.pseudonymize(tenant, texte, &terms).await?;
     Ok(masque)
 }
