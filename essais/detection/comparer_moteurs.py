@@ -10,10 +10,7 @@ défaut http://127.0.0.1:5002). Les tableaux détaillés vont dans SORTIE (défa
 le dossier courant). Mémoire relevée sous Windows et Linux seulement.
 
 BINAIRE doit être compilé avec `--features ner-integre`. DOSSIER_DU_MODELE
-contient deux fichiers, à télécharger une fois (licence MIT) :
-  model.onnx      https://huggingface.co/cmarkea/distilcamembert-base-ner/resolve/main/model.onnx
-  tokenizer.json  https://huggingface.co/Xenova/camembert-ner/resolve/main/tokenizer.json
-(le second dépôt porte le même vocabulaire, déjà converti au format `tokenizer.json`).
+contient `model.onnx`, posé par `pseudo-gateway telecharger-modele`.
 """
 import json, os, pathlib, re, secrets, socket, statistics, subprocess, sys, tempfile, time, urllib.request
 
