@@ -26,5 +26,10 @@
   {"categorie": "adresse", "cas": "sans numéro ni code postal", "texte": "Le rendez-vous est rue des Lilas, près de la mairie.", "sensibles": ["rue des Lilas"]},
   {"categorie": "adresse", "cas": "code postal et ville seuls", "texte": "Le siège est à 69003 Lyon.", "sensibles": ["69003", "Lyon"]},
   {"categorie": "adresse", "cas": "code postal et ville seuls sur une ligne", "texte": "Camille Roussel\n69003 Lyon", "sensibles": ["Camille", "Roussel", "69003", "Lyon"]},
-  {"categorie": "adresse", "cas": "adresse sur deux lignes", "texte": "Adresse :\n12 rue des Lilas\n69003 Lyon", "sensibles": ["12", "rue des Lilas", "69003", "Lyon"]}
+  {"categorie": "adresse", "cas": "adresse sur deux lignes", "texte": "Adresse :\n12 rue des Lilas\n69003 Lyon", "sensibles": ["12", "rue des Lilas", "69003", "Lyon"]},
+  {"categorie": "tableau", "cas": "étiquette devant une société", "texte": "L'employeur Atelier Morel SAS, dont le siège social est situé 12 quai des Chartrons, 33000 Bordeaux", "sensibles": ["Atelier Morel", "quai des Chartrons", "33000", "Bordeaux"], "lisibles": ["L'employeur", "SAS"]},
+  {"categorie": "tableau", "cas": "métier dans une phrase", "texte": "Le salarié est engagé en qualité de Développeur web confirmé.", "sensibles": [], "lisibles": ["Développeur web"]},
+  {"categorie": "tableau", "cas": "étiquette devant une organisation", "texte": "Convention collective applicable Syntec (IDCC 1486)", "sensibles": [], "lisibles": ["Convention collective applicable"]},
+  {"categorie": "tableau", "cas": "ville derrière son étiquette", "texte": "Lieu de travail Bordeaux, télétravail partiel possible", "sensibles": ["Bordeaux"], "lisibles": ["Lieu de travail", "télétravail"]},
+  {"categorie": "tableau", "cas": "rubrique de contrat", "texte": "Rémunération et temps de travail\n\nRémunération brute mensuelle 3 200,00 EUR", "sensibles": [], "lisibles": ["Rémunération", "EUR"]}
 ]

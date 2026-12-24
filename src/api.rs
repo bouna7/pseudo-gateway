@@ -65,15 +65,16 @@ pub struct PseudoReq {
     /// Termes que la détection automatique ne connaît pas.
     #[serde(default)]
     pub custom_terms: Vec<CustomTermDto>,
-    /// Types à **laisser en clair**, parmi PERSON, ORG, LOC, ADDRESS, EMAIL,
-    /// PHONE, IBAN, CARD et NIR. Absent ou vide : tout ce qui est détecté est
-    /// masqué.
+    /// Catégories à **laisser en clair**, parmi `COUNTRY` (pays), `BANK`
+    /// (banques) et `HOSPITAL` (hôpitaux et cliniques). Absent ou vide : tout
+    /// ce qui est détecté est masqué.
     ///
-    /// Plus on masque, moins le modèle a d'éléments pour analyser le texte ;
-    /// mais ce qui est listé ici lui est envoyé tel quel. Une valeur de
-    /// `custom_terms` reste masquée, quel que soit son type.
+    /// Rien d'autre ne se choisit : noms de personnes, sociétés, villes,
+    /// adresses, e-mails, téléphones, IBAN, cartes et numéros de sécurité
+    /// sociale sont toujours masqués, et les demander ici est refusé (400).
+    /// Une valeur de `custom_terms` reste masquée, quelle que soit sa catégorie.
     #[serde(default)]
-    #[schema(example = json!(["LOC", "ORG"]))]
+    #[schema(example = json!(["COUNTRY", "BANK"]))]
     pub unmasked_types: Vec<String>,
     /// Espace de jetons (cloisonnement par client / document). Pour une clé de
     /// compte : 1 à 64 caractères parmi `[A-Za-z0-9._-]`.
@@ -204,7 +205,7 @@ pub async fn pseudonymize(
     // 3) Jetonnage + chiffrement (la synchronisation vit dans le store).
     let (text, tokens) = st
         .vault
-        .pseudonymize_sauf(&tenant, &req.text, &terms, &en_clair)
+        .pseudonymize(&tenant, &req.text, &terms)
         .await?;
     let deja = pseudonymize::jetons_presents(&req.text);
     tracing::info!(
@@ -409,10 +410,10 @@ Sont détectés automatiquement : e-mails, téléphones, IBAN, cartes bancaires,
 adresses postales, ainsi que noms, villes et organisations. Un terme que la
 détection ignore peut être fourni dans `custom_terms`.
 
-Pour laisser certaines informations lisibles, donnez leurs types dans
-`unmasked_types`, par exemple `["LOC", "ORG"]`. **Plus vous masquez, moins le
-modèle a d'éléments pour analyser vos données ; mais tout ce que vous laissez en
-clair lui est envoyé tel quel.**
+Trois catégories peuvent être laissées lisibles, avec `unmasked_types` : les
+pays (`COUNTRY`), les banques (`BANK`), les hôpitaux et cliniques (`HOSPITAL`).
+Tout le reste est toujours masqué. **Ce que vous laissez en clair est envoyé
+tel quel au modèle.**
 
 ## Sans écrire de code : le proxy de filtrage
 

@@ -21,6 +21,7 @@ mod adresse;
 mod api;
 mod app;
 mod auth;
+mod categories;
 mod crypto;
 mod error;
 mod exclusions;

@@ -482,15 +482,17 @@ mod tests {
         assert!(e["message"].as_str().unwrap().contains("custom_terms"));
     }
 
-    /// Le choix de l'appelant vaut pour les formats stricts comme pour les
-    /// noms détectés (ici une société, reconnue sans Presidio), jamais pour un
-    /// terme qu'il a nommé ; un type mal écrit est refusé.
+    /// Décision du 24/12/2026 : l'appelant ne choisit que parmi les pays, les
+    /// banques et les hôpitaux. Ici deux sociétés reconnues sans Presidio : la
+    /// banque se laisse lisible, l'autre jamais, pas plus qu'un terme qu'il a
+    /// nommé ou un e-mail. Demander un type masqué d'office est refusé.
     #[tokio::test]
-    async fn l_appelant_choisit_les_types_laisses_en_clair() {
+    async fn l_appelant_ne_choisit_que_parmi_trois_categories() {
         std::env::set_var("PRESIDIO_URL", "http://127.0.0.1:1"); // NER indisponible → regex
         let app = app(state(0));
         let cle = Some(("x-api-key", "interne"));
-        let texte = "Atelier Morel SAS, projet Brightwood, marie@exemple.fr";
+        let texte = "Atelier Morel SAS doit 200 euros à la Banque Populaire SA, \
+                     projet Brightwood, marie@exemple.fr";
         let masquer = |types: Value| {
             call(
                 &app,
@@ -505,36 +507,58 @@ mod tests {
                 }),
             )
         };
-        let (s, p) = masquer(json!(["ORG"])).await;
+        let (s, p) = masquer(json!([])).await;
         assert_eq!(s, StatusCode::OK);
-        assert_eq!(p["text"], "Atelier Morel SAS, projet [ORG_1], [EMAIL_1]");
+        assert_eq!(
+            p["text"],
+            "[ORG_1] SAS doit 200 euros à la [ORG_2] SA, projet [ORG_3], [EMAIL_1]"
+        );
 
-        let (_, p) = masquer(json!([])).await;
-        assert!(!p["text"].as_str().unwrap().contains("Morel"), "{p}");
+        let (s, p) = masquer(json!(["bank", "COUNTRY"])).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(
+            p["text"],
+            "[ORG_1] SAS doit 200 euros à la Banque Populaire SA, projet [ORG_3], [EMAIL_1]"
+        );
 
-        let (s, e) = masquer(json!(["SOCIETE"])).await;
-        assert_eq!(s, StatusCode::BAD_REQUEST);
-        assert!(e["message"].as_str().unwrap().contains("unmasked_types"));
+        for refuse in ["ORG", "PERSON", "EMAIL", "LOC", "SOCIETE"] {
+            let (s, e) = masquer(json!([refuse])).await;
+            assert_eq!(s, StatusCode::BAD_REQUEST, "{refuse}");
+            let message = e["message"].as_str().unwrap();
+            assert!(message.contains("unmasked_types") && message.contains("HOSPITAL"), "{message}");
+        }
     }
 
-    /// Même choix par le proxy, dans un texte comme dans un JSON imbriqué.
+    /// Même choix par le proxy, dans un texte comme dans un JSON imbriqué ; les
+    /// formats stricts restent masqués, et un type d'office est refusé.
     #[tokio::test]
-    async fn proxy_laisse_en_clair_les_types_demandes() {
-        let vu = corps_relaye_sauf(
-            state(0),
-            "v1/chat/completions",
-            json!({"messages": [
-                {"role": "user", "content": "marie@exemple.fr, 06 12 34 56 78"},
-                {"role": "tool", "content": r#"{"tel": "06 12 34 56 78", "carte": 4111111111111111}"#}
-            ]}),
-            "phone, card",
-        )
-        .await;
-        assert_eq!(vu["messages"][1]["content"], "[EMAIL_1], 06 12 34 56 78");
+    async fn proxy_ne_laisse_en_clair_que_les_categories_permises() {
+        let corps = json!({"messages": [
+            {"role": "user", "content": "Virement de la Banque Populaire SA à marie@exemple.fr"},
+            {"role": "tool", "content": r#"{"banque": "Banque Populaire SA", "carte": 4111111111111111}"#}
+        ]});
+        let vu = corps_relaye_sauf(state(0), "v1/chat/completions", corps.clone(), "BANK").await;
+        assert_eq!(
+            vu["messages"][1]["content"],
+            "Virement de la Banque Populaire SA à [EMAIL_1]"
+        );
         assert_eq!(
             vu["messages"][2]["content"],
-            r#"{"tel": "06 12 34 56 78", "carte": 4111111111111111}"#
+            r#"{"banque": "Banque Populaire SA", "carte": "[CARD_1]"}"#
         );
+
+        let app = app(state(0));
+        let cle = compte(&app).await;
+        let requete = Request::builder()
+            .method("POST")
+            .uri("/proxy/127.0.0.1:1/v1/chat/completions")
+            .header("content-type", "application/json")
+            .header("x-api-key", &cle)
+            .header("x-unmasked-types", "phone, card")
+            .body(Body::from(corps.to_string()))
+            .unwrap();
+        let reponse = app.clone().oneshot(requete).await.unwrap();
+        assert_eq!(reponse.status(), StatusCode::BAD_REQUEST);
     }
 
     /// La clé que `gen-keys` écrit dans `.env` porte le préfixe des clés de

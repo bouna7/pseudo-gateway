@@ -13,6 +13,7 @@
 //! transitent par le store.
 
 use crate::adresse;
+use crate::categories::Categorie;
 use crate::error::VaultError;
 use crate::normalize;
 use crate::keys::Keyring;
@@ -34,36 +35,82 @@ pub const TYPES_DETECTES: &[&str] = &[
     "PERSON", "ORG", "LOC", "ADDRESS", "EMAIL", "PHONE", "IBAN", "CARD", "NIR",
 ];
 
-/// Les types que l'appelant demande de **laisser en clair**.
+/// Les catégories que l'appelant demande de **laisser en clair**.
 ///
 /// L'option se dit dans ce sens, et non « ne masquer que… », pour que l'oubli
-/// reste du bon côté : sans elle tout est masqué, et un type ajouté plus tard à
-/// la détection le sera aussi chez ceux qui l'emploient déjà.
+/// reste du bon côté : sans elle tout est masqué.
+///
+/// Seules les catégories de [`Categorie`] se choisissent : pays, banques,
+/// hôpitaux. Les types de [`TYPES_DETECTES`] sont masqués d'office — la 0.5.27
+/// permettait de les laisser en clair, noms de personnes et numéros de sécurité
+/// sociale compris, ce qui a été retiré le 24/12/2026.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct TypesEnClair(Vec<&'static str>);
+pub struct TypesEnClair(Vec<Categorie>);
 
 impl TypesEnClair {
     /// Lit les noms fournis par l'appelant, sans tenir compte de la casse ; un
     /// nom vide est ignoré. Un nom inconnu est refusé : ignoré, il laisserait
-    /// croire à l'appelant que son choix est appliqué.
+    /// croire à l'appelant que son choix est appliqué. Un type masqué d'office
+    /// l'est aussi, pour la même raison.
     pub fn lire<'a>(noms: impl IntoIterator<Item = &'a str>) -> Result<Self, String> {
-        let mut types = Vec::new();
+        let mut categories = Vec::new();
         for nom in noms.into_iter().map(str::trim).filter(|n| !n.is_empty()) {
-            match TYPES_DETECTES.iter().find(|t| t.eq_ignore_ascii_case(nom)) {
-                Some(t) => types.push(*t),
+            match Categorie::lire(nom) {
+                Some(c) => categories.push(c),
+                None if TYPES_DETECTES.iter().any(|t| t.eq_ignore_ascii_case(nom)) => {
+                    return Err(format!(
+                        "le type « {nom} » est toujours masqué. Seuls peuvent être laissés \
+                         en clair : {}.",
+                        Categorie::liste()
+                    ))
+                }
                 None => {
                     return Err(format!(
-                        "type « {nom} » inconnu. Types possibles : {}.",
-                        TYPES_DETECTES.join(", ")
+                        "catégorie « {nom} » inconnue. Peuvent être laissés en clair : {}.",
+                        Categorie::liste()
                     ))
                 }
             }
         }
-        Ok(TypesEnClair(types))
+        Ok(TypesEnClair(categories))
     }
 
-    pub fn contient(&self, typ: &str) -> bool {
-        self.0.contains(&typ)
+    /// Cette valeur détectée est-elle d'une catégorie laissée en clair ?
+    pub fn laisse(&self, typ: &str, value: &str) -> bool {
+        !self.0.is_empty()
+            && crate::categories::de(typ, value).is_some_and(|c| self.0.contains(&c))
+    }
+
+    /// Retire de `trouves` — ce que la détection a relevé dans `text` — les
+    /// valeurs que l'appelant laisse en clair.
+    ///
+    /// Un nom relevé **à l'intérieur** d'une telle valeur part avec elle :
+    /// « Hôpital Édouard Herriot » laissé lisible ne doit pas devenir « Hôpital
+    /// `[PERSON_1]` ». Sauf s'il figure aussi ailleurs dans le texte : il
+    /// désigne alors peut-être quelqu'un, et dans le doute il reste masqué
+    /// partout.
+    pub fn trier(&self, text: &str, trouves: Vec<CustomTerm>) -> Vec<CustomTerm> {
+        let laissees: Vec<&str> = trouves
+            .iter()
+            .filter(|t| self.laisse(&t.typ, &t.value))
+            .map(|t| t.value.as_str())
+            .collect();
+        if laissees.is_empty() {
+            return trouves;
+        }
+        let mut ailleurs = text.to_string();
+        for valeur in &laissees {
+            ailleurs = ailleurs.replace(valeur, "\n");
+        }
+        let garde: Vec<bool> = trouves
+            .iter()
+            .map(|t| {
+                !laissees.iter().any(|l| l.contains(t.value.as_str()))
+                    || (!laissees.contains(&t.value.as_str()) && ailleurs.contains(&t.value))
+            })
+            .collect();
+        let mut garde = garde.into_iter();
+        trouves.into_iter().filter(|_| garde.next().unwrap_or(true)).collect()
     }
 }
 
@@ -743,29 +790,16 @@ impl Vault {
 
     /// Remplace les données sensibles par des jetons. Renvoie le texte « propre »
     /// (envoyable au LLM) et la liste des jetons créés/utilisés.
-    #[cfg(test)]
+    ///
+    /// Tout ce qui est reconnu ici est masqué : les formats stricts, les
+    /// adresses et les termes de `custom`. Le choix de l'appelant
+    /// ([`TypesEnClair`]) ne porte que sur ce que le NER relève, et s'applique
+    /// avant, dans `ner::enrichir`.
     pub async fn pseudonymize(
         &self,
         tenant: &str,
         text: &str,
         custom: &[CustomTerm],
-    ) -> Result<(String, Vec<String>), VaultError> {
-        self.pseudonymize_sauf(tenant, text, custom, &TypesEnClair::default()).await
-    }
-
-    /// Remplace les données sensibles par des jetons, en laissant lisibles les
-    /// formats stricts et les adresses dont le type est dans `en_clair`.
-    /// Renvoie le texte « propre » (envoyable au LLM) et ses jetons.
-    ///
-    /// Les termes de `custom` sont **toujours** masqués, quel que soit leur
-    /// type : l'appelant les a nommés un par un. Ceux du NER sont triés avant,
-    /// par `ner::enrichir`.
-    pub async fn pseudonymize_sauf(
-        &self,
-        tenant: &str,
-        text: &str,
-        custom: &[CustomTerm],
-        en_clair: &TypesEnClair,
     ) -> Result<(String, Vec<String>), VaultError> {
         // 0) Plages déjà jetonnées. Un texte peut légitimement contenir des
         //    jetons : l'historique d'une conversation, un document réindexé.
@@ -822,20 +856,6 @@ impl Vault {
         // 1 ter) On écarte tout ce qui tombe dans un jeton déjà présent, avant
         //    la résolution des chevauchements : un jeton n'est pas une donnée.
         hits.retain(|h| !protegees.iter().any(|(s, e)| h.start < *e && *s < h.end));
-
-        //    Puis ce que l'appelant laisse en clair. Un format strict plus court
-        //    qui le chevauche part avec lui : dans un IBAN laissé lisible, seize
-        //    chiffres ne sont pas une carte. Les termes et les noms détectés,
-        //    eux, restent masqués, même au milieu d'une adresse laissée lisible.
-        let (laisses, mut hits): (Vec<Hit>, Vec<Hit>) = hits
-            .into_iter()
-            .partition(|h| h.strict && en_clair.contient(&h.typ));
-        hits.retain(|h| {
-            !h.strict
-                || !laisses.iter().any(|l| {
-                    h.start < l.end && l.start < h.end && h.end - h.start < l.end - l.start
-                })
-        });
 
         // 1 ter bis) Le code postal qui précède un lieu lui est rattaché : il
         //    restait en clair devant la commune.
@@ -1305,56 +1325,99 @@ mod tests {
         assert!(b.contains("[PHONE_1]"), "{b}");
     }
 
-    async fn sauf(texte: &str, termes: &[CustomTerm], types: &[&str]) -> String {
-        let en_clair = TypesEnClair::lire(types.iter().copied()).unwrap();
-        vault().pseudonymize_sauf("t1", texte, termes, &en_clair).await.unwrap().0
+    fn terme(typ: &str, value: &str) -> CustomTerm {
+        CustomTerm { typ: typ.into(), value: value.into() }
     }
 
-    #[tokio::test]
-    async fn un_type_laisse_en_clair_n_en_demasque_aucun_autre() {
-        let texte = "a@b.co, 06 12 34 56 78, 2 85 07 75 123 456 78";
-        assert_eq!(sauf(texte, &[], &[]).await, "[EMAIL_1], [PHONE_1], [NIR_1]");
-        assert_eq!(
-            sauf(texte, &[], &["phone"]).await,
-            "[EMAIL_1], 06 12 34 56 78, [NIR_1]"
-        );
-    }
-
-    /// Seize chiffres d'un IBAN ont la forme d'une carte : l'IBAN laissé
-    /// lisible doit l'être en entier, et une vraie carte à côté rester masquée.
-    #[tokio::test]
-    async fn un_iban_laisse_en_clair_n_est_pas_pris_pour_une_carte() {
-        assert_eq!(
-            sauf(
-                "IBAN FR76 3000 6000 0112 3456 7890 189, carte 4111 1111 1111 1111",
-                &[],
-                &["IBAN"]
-            )
-            .await,
-            "IBAN FR76 3000 6000 0112 3456 7890 189, carte [CARD_1]"
-        );
-    }
-
-    /// Un terme nommé par l'appelant est masqué quel que soit son type, y
-    /// compris au milieu d'une adresse qu'il laisse lisible.
-    #[tokio::test]
-    async fn un_terme_fourni_reste_masque_dans_une_adresse_laissee_en_clair() {
-        let terme = |typ: &str, value: &str| CustomTerm {
-            typ: typ.into(),
-            value: value.into(),
-        };
-        let texte = "Au 12 rue des Lilas, 69003 Lyon";
-        assert_eq!(sauf(texte, &[], &["ADDRESS"]).await, texte);
-        let masque = sauf(texte, &[terme("LOC", "Lyon")], &["ADDRESS", "LOC"]).await;
-        assert!(!masque.contains("Lyon"), "{masque}");
-        assert!(masque.contains("12 rue des Lilas"), "{masque}");
+    /// Décision du 24/12/2026 : seuls les pays, les banques et les hôpitaux se
+    /// laissent en clair. Tout le reste est masqué d'office, et le demander est
+    /// refusé plutôt qu'ignoré.
+    #[test]
+    fn seules_trois_categories_se_laissent_en_clair() {
+        for nom in ["COUNTRY", "bank", "Hospital", "pays", "BANQUE", "hôpital"] {
+            assert!(TypesEnClair::lire([nom]).is_ok(), "{nom}");
+        }
+        for nom in TYPES_DETECTES {
+            let e = TypesEnClair::lire([*nom]).unwrap_err();
+            assert!(e.contains("toujours masqué") && e.contains("COUNTRY"), "{nom} : {e}");
+        }
+        let e = TypesEnClair::lire(["COUNTRY", "VILLE"]).unwrap_err();
+        assert!(e.contains("VILLE") && e.contains("inconnue") && e.contains("HOSPITAL"), "{e}");
+        assert_eq!(TypesEnClair::lire(["", " "]).unwrap(), TypesEnClair::default());
     }
 
     #[test]
-    fn un_type_inconnu_est_refuse_avec_la_liste_des_types() {
-        let e = TypesEnClair::lire(["LOC", "VILLE"]).unwrap_err();
-        assert!(e.contains("VILLE") && e.contains("PERSON"), "{e}");
-        assert_eq!(TypesEnClair::lire(["", " "]).unwrap(), TypesEnClair::default());
+    fn le_choix_ne_retire_que_les_valeurs_de_la_categorie() {
+        let trouves = || {
+            vec![
+                terme("PERSON", "Marie Dupont"),
+                terme("LOC", "Lyon"),
+                terme("LOC", "France"),
+                terme("ORG", "Banque Populaire"),
+                terme("ORG", "Atelier Morel"),
+                terme("ORG", "Clinique Pasteur"),
+            ]
+        };
+        let restants = |types: &[&str]| -> Vec<String> {
+            TypesEnClair::lire(types.iter().copied())
+                .unwrap()
+                .trier("", trouves())
+                .into_iter()
+                .map(|t| t.value)
+                .collect()
+        };
+        assert_eq!(restants(&[]).len(), 6, "sans choix, tout reste à masquer");
+        assert_eq!(
+            restants(&["COUNTRY"]),
+            ["Marie Dupont", "Lyon", "Banque Populaire", "Atelier Morel", "Clinique Pasteur"]
+        );
+        assert_eq!(
+            restants(&["BANK", "HOSPITAL"]),
+            ["Marie Dupont", "Lyon", "France", "Atelier Morel"]
+        );
+        assert_eq!(
+            restants(&["COUNTRY", "BANK", "HOSPITAL"]),
+            ["Marie Dupont", "Lyon", "Atelier Morel"]
+        );
+    }
+
+    /// Un hôpital laissé lisible l'est en entier : le nom qu'il porte ne
+    /// devient pas un jeton au milieu. Sauf si ce nom figure aussi ailleurs.
+    #[test]
+    fn un_nom_dans_un_hopital_laisse_en_clair_part_avec_lui() {
+        let hopital = TypesEnClair::lire(["HOSPITAL"]).unwrap();
+        let trouves = || {
+            vec![
+                terme("ORG", "Hôpital Édouard Herriot"),
+                terme("PERSON", "Édouard Herriot"),
+                terme("PERSON", "Camille Roussel"),
+            ]
+        };
+        let restants = |texte: &str| -> Vec<String> {
+            hopital.trier(texte, trouves()).into_iter().map(|t| t.value).collect()
+        };
+        assert_eq!(
+            restants("Camille Roussel est suivie à l'Hôpital Édouard Herriot."),
+            ["Camille Roussel"]
+        );
+        assert_eq!(
+            restants("Hôpital Édouard Herriot : M. Édouard Herriot, cousin de Camille Roussel."),
+            ["Édouard Herriot", "Camille Roussel"]
+        );
+    }
+
+    /// Les formats stricts, les adresses et les termes fournis par l'appelant
+    /// sont masqués quel que soit son choix.
+    #[tokio::test]
+    async fn le_choix_ne_touche_ni_les_formats_stricts_ni_les_termes_fournis() {
+        let tout = TypesEnClair::lire(["COUNTRY", "BANK", "HOSPITAL"]).unwrap();
+        let texte = "Marie, France, a@b.co, 06 12 34 56 78, 12 rue des Lilas, 69003 Lyon";
+        // Ce que l'appelant a nommé lui-même n'est jamais trié.
+        let fournis = [terme("LOC", "France")];
+        let detectes = tout.trier(texte, vec![terme("PERSON", "Marie"), terme("LOC", "France")]);
+        let termes: Vec<CustomTerm> = fournis.into_iter().chain(detectes).collect();
+        let (masque, _) = vault().pseudonymize("t1", texte, &termes).await.unwrap();
+        assert_eq!(masque, "[PERSON_1], [LOC_1], [EMAIL_1], [PHONE_1], [ADDRESS_1]");
     }
 
     /// Le cas du 13/12/2026 : la même adresse en fin de phrase et en milieu de

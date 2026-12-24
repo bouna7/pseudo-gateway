@@ -69,9 +69,9 @@ export class PseudoGateway {
    * @param {{type: string, value: string}[]} [customTerms] termes que la détection
    *   automatique ignore, par exemple `[{ type: 'PROJET', value: 'Horizon' }]`
    * @param {{unmaskedTypes?: string[]}} [options] `unmaskedTypes` laisse en clair
-   *   les types choisis, par exemple `['LOC', 'ORG']`. Plus on masque, moins le
-   *   modèle a d'éléments pour analyser le texte ; mais ce qui est listé lui est
-   *   envoyé tel quel.
+   *   les catégories choisies parmi `'COUNTRY'` (pays), `'BANK'` (banques) et
+   *   `'HOSPITAL'` (hôpitaux et cliniques). Tout le reste est toujours masqué ;
+   *   ce qui est listé est envoyé tel quel au modèle.
    * @returns {Promise<{text: string, tokens: string[], bracketed: string[]}>}
    */
   async pseudonymize(text, customTerms = [], { unmaskedTypes = [] } = {}) {

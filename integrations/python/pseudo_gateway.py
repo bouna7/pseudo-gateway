@@ -88,9 +88,10 @@ class PseudoGateway:
         `custom_terms` ajoute des termes que la détection automatique ignore,
         sous la forme `[("ORG", "JohnTech")]` — utile pour les noms de société.
 
-        `unmasked_types` laisse en clair les types choisis, par exemple
-        `["LOC", "ORG"]`. Plus on masque, moins le modèle a d'éléments pour
-        analyser le texte ; mais ce qui est listé lui est envoyé tel quel.
+        `unmasked_types` laisse en clair les catégories choisies parmi
+        `"COUNTRY"` (pays), `"BANK"` (banques) et `"HOSPITAL"` (hôpitaux et
+        cliniques). Tout le reste est toujours masqué ; ce qui est listé est
+        envoyé tel quel au modèle.
         """
         payload: dict = {"text": text}
         if custom_terms:

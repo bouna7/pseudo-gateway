@@ -400,8 +400,8 @@ fn rogner(
 /// (cf. [`adoucir_majuscules`]). Les valeurs trouvées deux fois ne posent pas de
 /// problème : la résolution de chevauchement du coffre écarte les doublons.
 ///
-/// Ce qui est d'un type laissé `en_clair` n'est pas ajouté ; les termes déjà
-/// présents dans `terms` ne sont jamais retirés.
+/// Ce qui est d'une catégorie laissée `en_clair` (pays, banque, hôpital) n'est
+/// pas ajouté ; les termes déjà présents dans `terms` ne sont jamais retirés.
 pub async fn enrichir(
     text: &str,
     terms: &mut Vec<crate::pseudonymize::CustomTerm>,
@@ -409,12 +409,12 @@ pub async fn enrichir(
 ) {
     let mut trouves = Vec::new();
     detecter(text, &mut trouves).await;
-    terms.extend(trouves.into_iter().filter(|t| !en_clair.contient(&t.typ)));
+    terms.extend(en_clair.trier(text, trouves));
 }
 
 async fn detecter(text: &str, terms: &mut Vec<crate::pseudonymize::CustomTerm>) {
     // Sans le modèle : elles restent masquées quand Presidio est indisponible.
-    for (typ, value) in societes(text) {
+    for (typ, value) in societes(text).into_iter().chain(lieux_etiquetes(text)) {
         terms.push(crate::pseudonymize::CustomTerm { typ, value });
     }
 
@@ -549,6 +549,9 @@ pub fn to_terms(text: &str, entities: &[PresidioEntity]) -> Vec<(String, String)
                 // partager un jeton : la civilité reste en clair.
                 value = exclusions::sans_civilite(&value).to_string();
             }
+            // « Convention collective applicable Syntec » : l'étiquette du
+            // champ reste lisible, seule la valeur est jetonnée.
+            value = exclusions::sans_etiquette_en_tete(&value).to_string();
             if exclusions::est_faux_positif(typ, &value) {
                 return None;
             }
@@ -613,7 +616,11 @@ fn completer_raison_sociale(chars: &[char], start: usize, end: usize) -> usize {
         if !est_un_nom_propre(&mot) {
             break;
         }
-        if !exclusions::est_mot_de_raison_sociale(&mot) && exclusions::est_faux_positif("ORG", &mot)
+        // « Banque », « Clinique » : écartés seuls, mais devant un nom propre
+        // ils ouvrent celui de l'établissement (« Banque Populaire SA »).
+        if !exclusions::est_mot_de_raison_sociale(&mot)
+            && crate::categories::de("ORG", &mot).is_none()
+            && exclusions::est_faux_positif("ORG", &mot)
         {
             break;
         }
@@ -683,6 +690,68 @@ pub fn societes(text: &str) -> Vec<(String, String)> {
     out
 }
 
+/// Une étiquette qui annonce un lieu, puis ce lieu : « Lieu de travail
+/// Bordeaux », « Ville : Le Havre », « née à Saint-Étienne ».
+static LIEU_ETIQUETE: Lazy<regex::Regex> = Lazy::new(|| {
+    regex::Regex::new(concat!(
+        r"(?:(?i:\blieu (?:de (?:travail|naissance|r[ée]sidence|livraison|mission|signature)",
+        r"|d['’](?:ex[ée]cution|affectation|exercice))\b[ \t\u{a0}]*:?)",
+        r"|(?i:\b(?:lieu|ville|commune|localit[ée])[ \t\u{a0}]*:)",
+        r"|(?i:\bn[ée](?:e|\(e\))? [àa]))",
+        r"[ \t\u{a0}]+",
+        r"((?:(?:Le|La|Les) )?\p{Lu}[\p{L}'’-]*(?: \p{Lu}[\p{L}'’-]*){0,2})",
+    ))
+    .expect("regex de lieu étiqueté valide")
+});
+
+/// Les lieux annoncés par leur étiquette. Voir [`LIEU_ETIQUETE`].
+///
+/// # Pourquoi
+///
+/// Le modèle a besoin d'une phrase pour reconnaître une ville. Dans la ligne
+/// d'un tableau — « Lieu de travail Bordeaux, télétravail partiel possible » —
+/// il ne voyait rien, et la commune partait en clair alors que « né à Pau »,
+/// trois lignes plus haut, était masqué (relevé en production le 23/12/2026).
+/// L'étiquette dit ce qui la suit plus sûrement que lui.
+///
+/// Le lieu s'arrête au premier mot qui est lui-même une étiquette (« Lieu de
+/// naissance Pau Nationalité française », quand un tableau est mis à plat) ou
+/// qui n'est pas un endroit (« Lieu de travail Télétravail »).
+pub fn lieux_etiquetes(text: &str) -> Vec<(String, String)> {
+    const PAS_UN_ENDROIT: &[&str] = &["teletravail", "domicile", "distanciel", "itinerant"];
+    let mut out: Vec<(String, String)> = Vec::new();
+    for capture in LIEU_ETIQUETE.captures_iter(text) {
+        let Some(brut) = capture.get(1) else { continue };
+        let mut retenus: Vec<&str> = Vec::new();
+        // Un article n'est gardé que si un nom le suit : « Le Havre », « Paris
+        // La Défense » — pas « Bordeaux Le » ni un article seul.
+        let mut articles: Vec<&str> = Vec::new();
+        for mot in brut.as_str().split(' ') {
+            if matches!(mot, "Le" | "La" | "Les") {
+                articles.push(mot);
+                continue;
+            }
+            let canonique = crate::normalize::base(mot);
+            if exclusions::est_faux_positif("LOC", mot)
+                || PAS_UN_ENDROIT.contains(&canonique.as_str())
+            {
+                break;
+            }
+            retenus.append(&mut articles);
+            retenus.push(mot);
+        }
+        if retenus.is_empty() {
+            continue;
+        }
+        let lieu = retenus.join(" ");
+        let lieu = lieu.trim_end_matches(['-', '\'', '’']).to_string();
+        if !out.iter().any(|(_, v)| *v == lieu) {
+            out.push(("LOC".to_string(), lieu));
+        }
+    }
+    out
+}
+
 /// Le nom qui suit une forme juridique finissant en `pos` : « SARL Durand, »,
 /// « SAS Martin & Fils », « SCI Les Tilleuls ». Mêmes mots admis que dans
 /// [`completer_raison_sociale`], plus un article en tête.
@@ -713,6 +782,7 @@ fn nom_apres_la_forme(chars: &[char], pos: usize) -> Option<String> {
         }
         if !est_un_nom_propre(&mot)
             || (!exclusions::est_mot_de_raison_sociale(&mot)
+                && crate::categories::de("ORG", &mot).is_none()
                 && exclusions::est_faux_positif("ORG", &mot))
             || exclusions::est_une_forme_juridique_ecrite(&mot)
         {
@@ -1288,5 +1358,71 @@ mod tests {
         // Ni les organisations ni les lieux ne gagnent a l'adoucissement.
         let e = [entite("ORG", 0, 16), entite("LOCATION", 0, 16)];
         assert!(noms_en_capitales("SOCIETE GENERALE", &e).is_empty());
+    }
+
+    /// Relevé en production le 23/12/2026 : la réponse affichait « L'employeur
+    /// est L'employeur Atelier Morel SAS », l'étiquette du tableau étant
+    /// entrée dans le nom de la société.
+    #[test]
+    fn l_etiquette_du_champ_n_entre_pas_dans_le_nom_de_la_societe() {
+        let orgs = |texte: &str| -> Vec<String> {
+            societes(texte).into_iter().map(|(_, v)| v).collect()
+        };
+        assert_eq!(
+            orgs("L'employeur Atelier Morel SAS, dont le siège social est situé 12 quai des Chartrons"),
+            vec!["Atelier Morel"]
+        );
+        assert_eq!(orgs("L’acquéreur Durand & Fils SARL"), vec!["Durand & Fils"]);
+        assert_eq!(orgs("Le Bailleur Immo Sud SCI"), vec!["Immo Sud"]);
+        // Un nom qui commence par un article élidé reste entier.
+        assert_eq!(orgs("L'Occitane Provence SA"), vec!["L'Occitane Provence"]);
+    }
+
+    /// Même relevé : « Convention collective applicable Syntec » partait d'un
+    /// bloc dans un jeton, et « Développeur web », « Rémunération » en étaient
+    /// chacun un.
+    #[test]
+    fn une_etiquette_ou_un_metier_ne_sont_pas_des_organisations() {
+        let texte = "Le salarié est engagé en qualité de Développeur web confirmé.\n\
+                     Convention collective applicable Syntec (IDCC 1486)\n\
+                     Rémunération brute mensuelle 3 200,00 EUR";
+        let entites = [
+            entite_sur(texte, "ORGANIZATION", "Développeur web"),
+            entite_sur(texte, "ORGANIZATION", "Convention collective applicable Syntec"),
+            entite_sur(texte, "ORGANIZATION", "Rémunération"),
+        ];
+        assert_eq!(to_terms(texte, &entites), vec![("ORG".to_string(), "Syntec".to_string())]);
+    }
+
+    /// Même relevé : « Lieu de travail Bordeaux » partait en clair, le modèle
+    /// ne reconnaissant pas une ville dans la ligne d'un tableau.
+    #[test]
+    fn un_lieu_annonce_par_son_etiquette_est_releve() {
+        let lieux = |texte: &str| -> Vec<String> {
+            lieux_etiquetes(texte).into_iter().map(|(_, v)| v).collect()
+        };
+        assert_eq!(
+            lieux("Lieu de travail Bordeaux, télétravail partiel possible"),
+            vec!["Bordeaux"]
+        );
+        assert_eq!(lieux("Lieu de travail : Paris La Défense"), vec!["Paris La Défense"]);
+        assert_eq!(lieux("LIEU DE NAISSANCE Le Havre"), vec!["Le Havre"]);
+        assert_eq!(lieux("Ville : Aix-en-Provence\nCommune: Pau"), vec!["Aix-en-Provence", "Pau"]);
+        assert_eq!(lieux("née à Saint-Étienne, de nationalité française"), vec!["Saint-Étienne"]);
+        assert_eq!(lieux("né(e) à Pau et né à Pau"), vec!["Pau"]);
+        // Tableau mis à plat : le lieu s'arrête à l'étiquette suivante.
+        assert_eq!(lieux("Lieu de naissance Pau Nationalité française"), vec!["Pau"]);
+        // Rien qui soit un endroit, ou pas d'étiquette qui en annonce un.
+        for texte in [
+            "Lieu de travail Télétravail complet",
+            "Lieu de travail à définir",
+            "Lieu de travail La",
+            "La ville Lumière",
+            "en ville Samedi",
+            "Il est né le 14/03/1994",
+            "Milieu de travail Agréable",
+        ] {
+            assert!(lieux(texte).is_empty(), "{texte} : {:?}", lieux(texte));
+        }
     }
 }

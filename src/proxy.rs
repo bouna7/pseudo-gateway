@@ -604,7 +604,6 @@ async fn masquer_hors_chaines(
     st: &AppState,
     tenant: &str,
     texte: &str,
-    en_clair: &TypesEnClair,
 ) -> Result<String, AppError> {
     static NOMBRE: Lazy<regex::Regex> = Lazy::new(|| {
         regex::Regex::new(r"-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?").expect("regex valide")
@@ -618,7 +617,7 @@ async fn masquer_hors_chaines(
         }
         let (masque, _) = st
             .vault
-            .pseudonymize_sauf(tenant, nombre.as_str(), &[], en_clair)
+            .pseudonymize(tenant, nombre.as_str(), &[])
             .await?;
         if masque != nombre.as_str() {
             rendu.push_str(&texte[dernier..nombre.start()]);
@@ -716,7 +715,7 @@ fn masquer_champ<'a>(
         let mut rendu = String::with_capacity(texte.len());
         let mut dernier = 0;
         for ((debut, fin), valeur) in litteraux.into_iter().zip(valeurs) {
-            rendu.push_str(&masquer_hors_chaines(st, tenant, &texte[dernier..debut], en_clair).await?);
+            rendu.push_str(&masquer_hors_chaines(st, tenant, &texte[dernier..debut]).await?);
             dernier = fin;
             let ecrit = &texte[debut..fin];
             let Some(valeur) = valeur else {
@@ -726,7 +725,7 @@ fn masquer_champ<'a>(
             let masque = if imbrique(&valeur) {
                 masquer_champ(st, tenant, &valeur, en_clair, niveau + 1).await?
             } else {
-                st.vault.pseudonymize_sauf(tenant, &valeur, &termes, en_clair).await?.0
+                st.vault.pseudonymize(tenant, &valeur, &termes).await?.0
             };
             if masque == valeur {
                 rendu.push_str(ecrit);
@@ -734,7 +733,7 @@ fn masquer_champ<'a>(
                 rendu.push_str(&Value::String(masque).to_string());
             }
         }
-        rendu.push_str(&masquer_hors_chaines(st, tenant, &texte[dernier..], en_clair).await?);
+        rendu.push_str(&masquer_hors_chaines(st, tenant, &texte[dernier..]).await?);
         Ok(rendu)
     })
 }
@@ -825,7 +824,7 @@ async fn masquer_texte(
 ) -> Result<String, AppError> {
     let mut terms: Vec<CustomTerm> = Vec::new();
     ner::enrichir(texte, &mut terms, en_clair).await;
-    let (masque, _) = st.vault.pseudonymize_sauf(tenant, texte, &terms, en_clair).await?;
+    let (masque, _) = st.vault.pseudonymize(tenant, texte, &terms).await?;
     Ok(masque)
 }
 
@@ -1554,7 +1553,7 @@ pub async fn mode_emploi(
                     "X-Api-Key": "pgw_… (clé de cette passerelle)",
                     "Authorization": "Bearer sk-… (clé de votre fournisseur, relayée telle quelle)",
                     "X-Tenant-Id": "optionnel : cloisonne les jetons par dossier",
-                    "X-Unmasked-Types": "optionnel : types laissés en clair, ex. LOC,ORG"
+                    "X-Unmasked-Types": "optionnel : catégories laissées en clair parmi COUNTRY, BANK, HOSPITAL"
                 }
             },
             "hotes_autorises": hotes,

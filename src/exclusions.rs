@@ -232,14 +232,86 @@ const ETIQUETTES: &[&str] = &[
     "diplomes", "statut", "statuts", "regle", "reglee", "motif", "observations", "remarques",
     "commentaire", "commentaires", "attestation", "certificat", "mandat", "bail",
     "depot de garantie", "destination", "responsabilite",
+    // contrat de travail : relevé le 23/12/2026, « Rémunération » sortait en
+    // `[ORG_7]` à chaque ligne d'un contrat indexé.
+    "remuneration", "remuneration brute", "remuneration brute mensuelle", "remuneration nette",
+    "duree hebdomadaire", "duree du travail", "temps de travail", "horaires", "periode d'essai",
+    "type de contrat", "date de debut", "date d'embauche", "date de fin", "lieu de travail",
+    "convention collective", "convention collective applicable", "poste et fonctions",
+    "poste occupe", "qualification", "classification", "coefficient", "preavis", "conges",
+    "conges payes", "avantages", "prime", "primes", "mutuelle", "prevoyance",
     // formules
     "chere", "chers", "cheres", "cher client", "chere cliente", "bien cordialement",
 ];
 
+/// Noms de métier, en forme canonique. Aucun n'est une organisation, et aucun
+/// n'est ici un nom de famille courant : « Boulanger », « Marchand », « Berger »
+/// ou « Médecin » n'y figurent pas, parce qu'ils nomment aussi des personnes.
+///
+/// Le modèle français les prend pour des noms dès qu'ils portent une capitale :
+/// « engagé en qualité de Développeur web confirmé » devenait « en qualité de
+/// `[ORG_5]` confirmé » (relevé en production le 23/12/2026), et un métier
+/// écrit seul sous le nom, en tête de CV, sortait en `[PERSON]` (22/12/2026).
+/// Comme pour le vocabulaire de facture, une valeur n'est écartée que si
+/// **tous** ses mots le sont : « Chef de projet » tombe, « Manager One SAS »
+/// reste masqué.
+const METIERS: &[&str] = &[
+    "developpeur", "developpeuse", "ingenieur", "ingenieure", "technicien", "technicienne",
+    "comptable", "consultant", "consultante", "analyste", "architecte", "gestionnaire",
+    "assistant", "assistante", "stagiaire", "alternant", "alternante", "apprenti", "apprentie",
+    "commercial", "commerciale", "informaticien", "informaticienne", "infirmier", "infirmiere",
+    "secretaire", "juriste", "graphiste", "designer", "redacteur", "redactrice", "formateur",
+    "formatrice", "manager", "chef", "projet", "projets", "equipe", "charge", "chargee",
+    "mission", "conseiller", "conseillere", "administrateur", "administratrice", "cadre",
+    "employe", "employee", "ouvrier", "ouvriere", "agent", "adjoint", "adjointe", "chauffeur",
+    "livreur", "serveur", "serveuse", "vendeuse", "caissier", "caissiere", "magasinier",
+    "operateur", "operatrice", "animateur", "animatrice", "educateur", "educatrice",
+    "enseignant", "enseignante", "etudiant", "etudiante",
+];
+
+/// Ce qui précise un métier : « Développeur web », « Comptable senior ». Écarté
+/// partout sauf dans un nom de personne, où « Junior » est aussi un prénom.
+const PRECISIONS_DE_METIER: &[&str] = &[
+    "web", "junior", "senior", "confirme", "confirmee", "debutant", "debutante", "frontend",
+    "backend", "fullstack", "logiciel", "informatique",
+];
+
 /// Dit si `value` est, en entier, une étiquette ou un titre de rubrique.
+///
+/// L'article élidé ne change rien : « L'employeur » est l'étiquette
+/// « employeur ». Seul celui-là est retiré — « La Poste » n'est pas « poste ».
 fn est_une_etiquette(value: &str) -> bool {
     let valeur = normalize::base(value.trim_matches(|c: char| !c.is_alphanumeric()));
-    ETIQUETTE.contains(valeur.replace('\u{2019}', "'").as_str())
+    let valeur = valeur.replace('\u{2019}', "'");
+    ETIQUETTE.contains(valeur.as_str())
+        || valeur.strip_prefix("l'").is_some_and(|nue| ETIQUETTE.contains(nue))
+}
+
+/// Retire l'étiquette de champ placée devant une valeur : « Convention
+/// collective applicable Syntec » rend « Syntec ».
+///
+/// # Pourquoi
+///
+/// Un tableau extrait d'un PDF met l'étiquette et la valeur sur une même
+/// ligne, sans rien entre elles. Le modèle rend alors les deux d'un bloc, et
+/// l'étiquette disparaissait dans le jeton : le modèle de langage lisait
+/// « `[ORG_6]` (IDCC 1486) » sans savoir de quoi il s'agissait (relevé en
+/// production le 23/12/2026).
+///
+/// Seules les étiquettes d'au moins deux mots sont retirées. Une étiquette d'un
+/// mot ouvre trop de vrais noms : « Centre Pompidou », « Pays Basque »,
+/// « Contact Energy ».
+pub fn sans_etiquette_en_tete(value: &str) -> &str {
+    let debuts: Vec<usize> = value
+        .split_whitespace()
+        .map(|mot| mot.as_ptr() as usize - value.as_ptr() as usize)
+        .collect();
+    for n in (2..debuts.len().min(5)).rev() {
+        if est_une_etiquette(value[..debuts[n]].trim_end()) {
+            return &value[debuts[n]..];
+        }
+    }
+    value
 }
 
 /// « Cher client » n'est pas le département du Cher : le mot n'est un lieu que
@@ -264,6 +336,9 @@ static ETIQUETTE: Lazy<HashSet<&'static str>> = Lazy::new(|| ensemble(&[ETIQUETT
 static FORMES: Lazy<HashSet<&'static str>> = Lazy::new(|| ensemble(&[FORMES_JURIDIQUES]));
 static CODES: Lazy<HashSet<&'static str>> = Lazy::new(|| ensemble(&[DEVISES_ISO, ETATS]));
 static TITRES: Lazy<HashSet<&'static str>> = Lazy::new(|| ensemble(&[CIVILITES]));
+static METIER: Lazy<HashSet<&'static str>> = Lazy::new(|| ensemble(&[METIERS]));
+static PRECISION_DE_METIER: Lazy<HashSet<&'static str>> =
+    Lazy::new(|| ensemble(&[PRECISIONS_DE_METIER]));
 
 /// Dit si un mot, pris seul, ne peut pas être une donnée à masquer.
 fn mot_ecarte(typ: &str, mot: &str) -> bool {
@@ -275,6 +350,8 @@ fn mot_ecarte(typ: &str, mot: &str) -> bool {
     let canonique = canonique.as_str();
     OUTILS.contains(canonique)
         || FACTURE.contains(canonique)
+        || METIER.contains(canonique)
+        || (typ != "PERSON" && PRECISION_DE_METIER.contains(canonique))
         // « Docteur » ou « Maître » rendu seul en PERSON ne nomme personne.
         || (typ == "PERSON" && TITRES.contains(canonique))
         || (typ != "PERSON"
@@ -690,6 +767,51 @@ mod tests {
                 code.chars().all(|c| c.is_ascii_uppercase()),
                 "« {code} » doit être en capitales"
             );
+        }
+    }
+
+    /// Relevé en production le 23/12/2026 sur un contrat de travail.
+    #[test]
+    fn un_metier_ou_une_rubrique_de_contrat_ne_nomment_personne() {
+        for (typ, valeur) in [
+            ("ORG", "Développeur web"),
+            ("ORG", "Rémunération"),
+            ("ORG", "Chef de projet"),
+            ("ORG", "Période d'essai"),
+            ("PERSON", "Développeuse"),
+            ("PERSON", "Comptable"),
+            ("PERSON", "L'employeur"),
+            ("ORG", "L’employeur"),
+        ] {
+            assert!(est_faux_positif(typ, valeur), "{typ} « {valeur} »");
+        }
+        // Un nom propre à côté du métier, et la valeur reste à masquer.
+        for (typ, valeur) in [
+            ("ORG", "Manager One"),
+            ("ORG", "Web Summit"),
+            ("PERSON", "Junior"),
+            ("PERSON", "Camille Comptable"),
+            ("ORG", "La Poste"),
+            ("ORG", "L'Occitane"),
+        ] {
+            assert!(!est_faux_positif(typ, valeur), "{typ} « {valeur} »");
+        }
+    }
+
+    #[test]
+    fn l_etiquette_de_plusieurs_mots_est_retiree_devant_la_valeur() {
+        for (ecrit, attendu) in [
+            ("Convention collective applicable Syntec", "Syntec"),
+            ("Lieu de travail Bordeaux", "Bordeaux"),
+            ("Siège social Atelier Morel", "Atelier Morel"),
+            ("Date de naissance", "Date de naissance"),
+            // Une étiquette d'un mot ouvre trop de vrais noms.
+            ("Centre Pompidou", "Centre Pompidou"),
+            ("Pays Basque", "Pays Basque"),
+            ("Contact Energy", "Contact Energy"),
+            ("Atelier Morel", "Atelier Morel"),
+        ] {
+            assert_eq!(sans_etiquette_en_tete(ecrit), attendu, "« {ecrit} »");
         }
     }
 }
