@@ -167,9 +167,10 @@ USAGE :
                             pose et vérifie le modèle du détecteur de noms intégré
                             (installation sans Docker : NER_MOTEUR=integre)
 
-Détection des noms (NER_MOTEUR) : presidio par défaut, integre sans Docker,
-aucun pour s'en passer. Tant que le moteur choisi ne répond pas, les textes
-sont refusés (503) plutôt que transmis avec leurs noms.
+Détection des noms (NER_MOTEUR) : presidio par défaut, integre pour un
+programme compilé avec le détecteur intégré, aucun pour s'en passer. Tant que
+le moteur choisi ne répond pas, les textes sont refusés (503) plutôt que
+transmis avec leurs noms.
 
 Variables principales : PSEUDO_KEY_1, PSEUDO_INDEX_KEY, VAULT_STORE, REDIS_URL,
 PGW_KEY, GATEWAY_API_KEY, ADMIN_API_KEY, PUBLIC_SIGNUP, CORS_ALLOWED_ORIGINS,
@@ -202,10 +203,11 @@ fn secrets_neufs() -> String {
          # Cle interne de vos propres services : sans quota, libre de son tenant_id.\n\
          GATEWAY_API_KEY={}\n\
          # Detection des noms de personnes, villes et societes. Avec Docker, Presidio\n\
-         # est fourni : ne rien changer. Sans Docker, choisir une des deux lignes :\n\
-         #   integre = modele pose par \"pseudo-gateway telecharger-modele\"\n\
+         # est fourni : ne rien changer. Sans Presidio, chaque texte est refuse (503)\n\
+         # tant qu'une de ces deux lignes n'est pas decommentee :\n\
+         #   integre = detecteur integre, pour un programme compile avec cette\n\
+         #             option (voir README, \"Detecter les noms sans Docker\")\n\
          #   aucun   = s'en passer : les noms partent alors EN CLAIR\n\
-         # Sans ce choix et sans Presidio, chaque texte est refuse (503).\n\
          # NER_MOTEUR=integre\n\
          # NER_MOTEUR=aucun\n\
          # Documentation (/docs) et console (/admin/ui) : ouvertes par defaut.\n\
@@ -720,7 +722,8 @@ async fn sonde_ner_au_demarrage() {
         raison = %derniere,
         "DÉTECTION DES NOMS HORS SERVICE : Presidio ne répond pas, chaque texte est \
          REFUSÉ (503) plutôt que transmis avec ses noms. Diagnostic : GET /health/ner. \
-         Sans Docker : NER_MOTEUR=integre après « pseudo-gateway telecharger-modele ». \
-         Pour s'en passer en connaissance de cause : NER_MOTEUR=aucun"
+         Sans Presidio : NER_MOTEUR=integre si ce programme porte le détecteur \
+         intégré (voir README), ou NER_MOTEUR=aucun pour s'en passer en \
+         connaissance de cause"
     );
 }

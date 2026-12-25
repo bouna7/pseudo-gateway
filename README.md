@@ -747,8 +747,9 @@ Sans Redis, le service démarre quand même, avec un coffre en mémoire.
 texte (`503`) tant qu'aucun moteur ne cherche les noms. `gen-keys` écrit les
 deux choix en commentaire dans `.env` ; décommentez-en un :
 
-- `NER_MOTEUR=integre` masque aussi les noms, sans Presidio : voir la section
-  suivante ;
+- `NER_MOTEUR=integre` masque aussi les noms, sans Presidio. Les binaires
+  publiés ne portent pas encore ce détecteur : il faut compiler le programme
+  avec l'option, voir la section suivante ;
 - `NER_MOTEUR=aucun` s'en passe : restent masqués e-mail, téléphone, IBAN,
   carte, numéro de sécurité sociale, adresse postale, société à forme juridique
   écrite et vos propres termes. **Les noms de personnes et les villes partent
@@ -761,7 +762,7 @@ modèle de reconnaissance des noms tourne dans le programme lui-même et trouve
 les personnes, les lieux et les organisations. C'est une **option** : sans le
 réglage `NER_MOTEUR=integre`, rien ne change et Presidio reste le moteur.
 
-> **État au 24/12/2026 :** l'option est prête mais n'est pas encore dans les
+> **État au 25/12/2026 :** l'option est prête mais n'est pas encore dans les
 > binaires publiés. D'ici là, il faut compiler soi-même :
 > `cargo build --release --features ner-integre`. La compilation est vérifiée
 > sur les six cibles (workflow `ner-integre`).
