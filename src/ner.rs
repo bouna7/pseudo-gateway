@@ -634,8 +634,8 @@ pub async fn enrichir(
             // l'appelant n'a pas à connaître l'intérieur de l'installation.
             tracing::error!(
                 raison = %m,
-                "détection des noms indisponible : texte refusé. Pour la rétablir, voir \
-                 GET /health/ner ; pour s'en passer en connaissance de cause, NER_MOTEUR=aucun"
+                conseil = conseil(moteur),
+                "détection des noms indisponible : texte refusé. Diagnostic : GET /health/ner"
             );
             crate::error::AppError::Unavailable(
                 "détection des noms indisponible : texte refusé plutôt que masqué à moitié. \
@@ -647,6 +647,27 @@ pub async fn enrichir(
     completer_les_etablissements(text, &mut trouves);
     terms.extend(en_clair.trier(text, trouves));
     Ok(())
+}
+
+/// Ce que l'exploitant peut faire quand `moteur` n'a pas lu le texte.
+///
+/// Le refus d'un texte est la première chose que voit un client sans Docker,
+/// chez qui Presidio n'existe pas : lui dire seulement « NER_MOTEUR=aucun »,
+/// c'était lui montrer la sortie qui laisse partir les noms, et taire celle
+/// qui les masque.
+fn conseil(moteur: Moteur) -> &'static str {
+    match moteur {
+        Moteur::Presidio => {
+            "Presidio ne répond pas : le relancer. Sans Presidio, pour masquer les noms : \
+             « pseudo-gateway telecharger-modele » puis NER_MOTEUR=integre. Pour s'en passer \
+             en connaissance de cause : NER_MOTEUR=aucun"
+        }
+        Moteur::Integre => {
+            "le détecteur intégré n'a pas lu ce texte : vérifier le modèle avec \
+             « pseudo-gateway telecharger-modele »"
+        }
+        Moteur::Aucun => "aucun moteur n'est appelé avec NER_MOTEUR=aucun",
+    }
 }
 
 /// Ajoute le nom d'un établissement de soins là où rien de déjà trouvé ne le
@@ -1394,6 +1415,18 @@ mod tests {
         assert!(valeurs.contains(&"Atelier Morel"), "{valeurs:?}");
         assert!(valeurs.contains(&"Bordeaux"), "{valeurs:?}");
         assert!(!valeurs.iter().any(|v| v.contains("Roussel")), "{valeurs:?}");
+    }
+
+    /// Un client sans Docker doit lire la sortie qui masque les noms avant
+    /// celle qui les laisse partir.
+    #[test]
+    fn le_conseil_cite_le_detecteur_integre_avant_de_proposer_de_s_en_passer() {
+        let texte = conseil(Moteur::Presidio);
+        let integre = texte.find("NER_MOTEUR=integre").expect("le détecteur intégré est cité");
+        let aucun = texte.find("NER_MOTEUR=aucun").expect("le réglage pour s'en passer est cité");
+        assert!(integre < aucun, "{texte}");
+        assert!(texte.contains("telecharger-modele"), "{texte}");
+        assert!(!conseil(Moteur::Integre).contains("NER_MOTEUR=aucun"));
     }
 
     #[test]
