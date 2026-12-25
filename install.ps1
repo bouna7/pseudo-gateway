@@ -52,4 +52,9 @@ Write-Host @"
 Demarrage rapide (dans le dossier de votre choix) :
   & '$exe' gen-keys | Out-File -Encoding ascii .env
   & '$exe'            # API sur http://localhost:8080
+
+Noms de personnes et villes : sans Presidio, chaque texte est refuse tant que
+vous n'avez pas choisi. Pour les masquer avec le detecteur integre (270 Mo) :
+  & '$exe' telecharger-modele
+  Add-Content .env 'NER_MOTEUR=integre'
 "@

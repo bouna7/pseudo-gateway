@@ -747,9 +747,9 @@ Sans Redis, le service démarre quand même, avec un coffre en mémoire.
 texte (`503`) tant qu'aucun moteur ne cherche les noms. `gen-keys` écrit les
 deux choix en commentaire dans `.env` ; décommentez-en un :
 
-- `NER_MOTEUR=integre` masque aussi les noms, sans Presidio. Les binaires
-  publiés ne portent pas encore ce détecteur : il faut compiler le programme
-  avec l'option, voir la section suivante ;
+- `NER_MOTEUR=integre` masque aussi les noms, sans Presidio : le détecteur est
+  dans le programme, il reste à poser son modèle (270 Mo). Voir la section
+  suivante ;
 - `NER_MOTEUR=aucun` s'en passe : restent masqués e-mail, téléphone, IBAN,
   carte, numéro de sécurité sociale, adresse postale, société à forme juridique
   écrite et vos propres termes. **Les noms de personnes et les villes partent
@@ -762,10 +762,9 @@ modèle de reconnaissance des noms tourne dans le programme lui-même et trouve
 les personnes, les lieux et les organisations. C'est une **option** : sans le
 réglage `NER_MOTEUR=integre`, rien ne change et Presidio reste le moteur.
 
-> **État au 25/12/2026 :** l'option est prête mais n'est pas encore dans les
-> binaires publiés. D'ici là, il faut compiler soi-même :
-> `cargo build --release --features ner-integre`. La compilation est vérifiée
-> sur les six cibles (workflow `ner-integre`).
+> Les binaires publiés portent ce détecteur depuis la 0.6.1, pour les six
+> cibles. Une compilation depuis les sources le demande :
+> `cargo build --release --features ner-integre`.
 
 **1. Poser le modèle** (270 Mo, une seule fois). La commande le télécharge
 depuis le dépôt de son éditeur, vérifie son empreinte SHA-256, puis le charge et
@@ -780,10 +779,15 @@ Le fichier arrive dans le dossier `modele-ner`, à côté du programme (ou dans
 la main puis lancez la même commande : elle ne télécharge rien, elle vérifie le
 fichier présent.
 
-**2. Activer**, dans `.env` :
+**2. Activer**, dans `.env` : décommentez la ligne `NER_MOTEUR=integre` écrite
+par `gen-keys`, ou ajoutez-la :
 
+```bash
+echo NER_MOTEUR=integre >> .env                 # Linux, macOS
 ```
-NER_MOTEUR=integre
+
+```powershell
+Add-Content .env "NER_MOTEUR=integre"           # Windows
 ```
 
 **3. Démarrer et vérifier** :

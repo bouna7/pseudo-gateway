@@ -60,4 +60,9 @@ cat <<'EOF'
 Démarrage rapide :
   pseudo-gateway gen-keys > .env   # secrets neufs
   pseudo-gateway                   # API sur http://localhost:8080
+
+Noms de personnes et villes : sans Presidio, chaque texte est refusé tant que
+vous n'avez pas choisi. Pour les masquer avec le détecteur intégré (270 Mo) :
+  pseudo-gateway telecharger-modele
+  echo NER_MOTEUR=integre >> .env
 EOF

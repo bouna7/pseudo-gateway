@@ -1,6 +1,10 @@
 # Distribution « partout » : pousser un tag `vX.Y.Z` produit
 #   - les binaires Linux / Windows / macOS (x86_64 + ARM64) dans une Release GitHub
-#     (ceux de macOS peuvent arriver après coup, cf. `github-release`) ;
+#     (ceux de macOS peuvent arriver après coup, cf. `github-release`), compilés
+#     avec le détecteur de noms intégré (`--features ner-integre`) : sans lui, un
+#     client sans Docker n'a aucun moyen de masquer les noms. Il ne sert que si
+#     l'on pose NER_MOTEUR=integre ; le workflow `ner-integre` vérifie cette
+#     compilation avant un tag ;
 #   - l'image multi-arch ghcr.io/<owner>/pseudo-gateway (amd64 + arm64) ;
 #   - l'image NER ghcr.io/<owner>/pseudo-gateway-presidio (amd64 + arm64).
 #
@@ -43,7 +47,7 @@ jobs:
       # Binaires Linux statiques (musl) : tournent sur toute distribution.
       - if: contains(matrix.target, 'musl')
         run: sudo apt-get update && sudo apt-get install -y musl-tools
-      - run: cargo build --release --locked --target ${{ matrix.target }}
+      - run: cargo build --release --locked --features ner-integre --target ${{ matrix.target }}
 
       - name: Archive (Linux)
         if: matrix.archive == 'tar.gz'
@@ -96,7 +100,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: macos
-      - run: cargo build --release --locked --target aarch64-apple-darwin --target x86_64-apple-darwin
+      - run: cargo build --release --locked --features ner-integre --target aarch64-apple-darwin --target x86_64-apple-darwin
       - name: Archives
         shell: bash
         run: |
