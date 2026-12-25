@@ -167,6 +167,10 @@ USAGE :
                             pose et vérifie le modèle du détecteur de noms intégré
                             (installation sans Docker : NER_MOTEUR=integre)
 
+Détection des noms (NER_MOTEUR) : presidio par défaut, integre sans Docker,
+aucun pour s'en passer. Tant que le moteur choisi ne répond pas, les textes
+sont refusés (503) plutôt que transmis avec leurs noms.
+
 Variables principales : PSEUDO_KEY_1, PSEUDO_INDEX_KEY, VAULT_STORE, REDIS_URL,
 PGW_KEY, GATEWAY_API_KEY, ADMIN_API_KEY, PUBLIC_SIGNUP, CORS_ALLOWED_ORIGINS,
 ENABLE_DOCS, ENABLE_ADMIN_UI,
@@ -197,6 +201,13 @@ fn secrets_neufs() -> String {
          ADMIN_API_KEY=pga_{}\n\
          # Cle interne de vos propres services : sans quota, libre de son tenant_id.\n\
          GATEWAY_API_KEY={}\n\
+         # Detection des noms de personnes, villes et societes. Avec Docker, Presidio\n\
+         # est fourni : ne rien changer. Sans Docker, choisir une des deux lignes :\n\
+         #   integre = modele pose par \"pseudo-gateway telecharger-modele\"\n\
+         #   aucun   = s'en passer : les noms partent alors EN CLAIR\n\
+         # Sans ce choix et sans Presidio, chaque texte est refuse (503).\n\
+         # NER_MOTEUR=integre\n\
+         # NER_MOTEUR=aucun\n\
          # Documentation (/docs) et console (/admin/ui) : ouvertes par defaut.\n\
          # Sur une instance exposee a Internet, decommentez ces deux lignes.\n\
          # ENABLE_DOCS=false\n\
@@ -267,6 +278,7 @@ const OPTIONS: &[&str] = &[
     "PRESIDIO_URL",
     "PRESIDIO_LANG",
     "PRESIDIO_TIMEOUT_MS",
+    "NER_MOTEUR",
 ];
 
 /// Volontairement hors des composes : `ALLOW_INSECURE` lève la garde qui refuse
@@ -441,6 +453,14 @@ async fn main() {
     if ner::moteur_integre() {
         tracing::info!(
             "détection automatique opérationnelle (noms, lieux, organisations) : modèle intégré"
+        );
+    }
+    if ner::moteur() == Ok(ner::Moteur::Aucun) {
+        tracing::warn!(
+            "DÉTECTION DES NOMS DÉSACTIVÉE (NER_MOTEUR=aucun) : restent masqués e-mails, \
+             téléphones, IBAN, cartes, numéros de sécurité sociale, adresses postales, \
+             sociétés à forme juridique écrite et vos propres termes. Les noms de \
+             personnes, les villes et les autres organisations partent EN CLAIR au modèle"
         );
     }
 
@@ -652,8 +672,9 @@ async fn main() {
         version = env!("CARGO_PKG_VERSION"),
         "Passerelle de pseudonymisation prête sur http://{addr}"
     );
-    // Le modèle intégré a déjà été vérifié, avant l'ouverture du port.
-    if !ner::moteur_integre() {
+    // Le modèle intégré a déjà été vérifié, avant l'ouverture du port ; sans
+    // moteur, il n'y a rien à sonder.
+    if ner::moteur() == Ok(ner::Moteur::Presidio) {
         tokio::spawn(sonde_ner_au_demarrage());
     }
     if let Err(e) = axum::serve(
@@ -669,12 +690,10 @@ async fn main() {
 
 /// Dit au démarrage si la détection automatique sert, ou non.
 ///
-/// Elle est volontairement tolérante à l'exécution (cf. `src/ner.rs`), ce qui
-/// est le bon choix — mais, jusqu'ici, un NER mort ne laissait **aucune trace**
-/// au démarrage : la passerelle annonçait qu'elle était prête et masquait les
-/// e-mails en taisant que les noms et les villes partaient en clair. Deux
-/// pannes de ce type ont duré des heures faute de cette ligne (2026-07-18 et
-/// 2026-11-11).
+/// Un Presidio muet fait refuser chaque texte (cf. `ner::enrichir`) : cette
+/// ligne dit pourquoi, avant le premier appel. Jusqu'à la 0.5.31 la passerelle
+/// continuait sans lui, et deux pannes ont laissé partir les noms pendant des
+/// heures (2026-07-18 et 2026-11-11).
 ///
 /// Plusieurs tentatives espacées : Presidio met 20 à 60 s à charger son modèle,
 /// et il démarre en même temps que nous.
@@ -699,9 +718,9 @@ async fn sonde_ner_au_demarrage() {
     }
     tracing::error!(
         raison = %derniere,
-        "DÉTECTION AUTOMATIQUE HORS SERVICE : restent masqués e-mails, téléphones, \
-         IBAN, cartes, numéros de sécurité sociale, adresses postales et sociétés à \
-         forme juridique écrite. Les noms de personnes, les villes et les autres \
-         organisations partiront EN CLAIR au modèle. Diagnostic : GET /health/ner"
+        "DÉTECTION DES NOMS HORS SERVICE : Presidio ne répond pas, chaque texte est \
+         REFUSÉ (503) plutôt que transmis avec ses noms. Diagnostic : GET /health/ner. \
+         Sans Docker : NER_MOTEUR=integre après « pseudo-gateway telecharger-modele ». \
+         Pour s'en passer en connaissance de cause : NER_MOTEUR=aucun"
     );
 }

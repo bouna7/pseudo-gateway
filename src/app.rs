@@ -386,6 +386,9 @@ mod tests {
     use tower::ServiceExt;
 
     fn state(rate: u32) -> AppState {
+        // Aucun Presidio ne tourne pendant les tests : sans ce réglage, chaque
+        // texte serait refusé. Le refus lui-même est testé dans `ner.rs`.
+        std::env::set_var("NER_MOTEUR", "aucun");
         let vault = Vault::new(
             Keyring::from_master(&[7u8; 32]),
             Arc::new(InMemoryVaultStore::new()),
@@ -488,7 +491,6 @@ mod tests {
     /// nommé ou un e-mail. Demander un type masqué d'office est refusé.
     #[tokio::test]
     async fn l_appelant_ne_choisit_que_parmi_trois_categories() {
-        std::env::set_var("PRESIDIO_URL", "http://127.0.0.1:1"); // NER indisponible → regex
         let app = app(state(0));
         let cle = Some(("x-api-key", "interne"));
         let texte = "Atelier Morel SAS doit 200 euros à la Banque Populaire SA, \
@@ -565,7 +567,6 @@ mod tests {
     /// un appel qui en parle décide pour lui-même, y compris de tout masquer.
     #[tokio::test]
     async fn le_compte_garde_son_choix_de_donnees_a_masquer() {
-        std::env::set_var("PRESIDIO_URL", "http://127.0.0.1:1"); // NER indisponible → regex
         let app = app(state(0));
         let admin = Some(("x-admin-key", "admin"));
         let (s, a) = call(
@@ -722,7 +723,6 @@ mod tests {
     /// aucune des deux clés ne part du mauvais côté.
     #[tokio::test]
     async fn proxy_masque_a_l_aller_et_restitue_au_retour() {
-        std::env::set_var("PRESIDIO_URL", "http://127.0.0.1:1"); // NER indisponible → regex
         let vu = Arc::new(std::sync::Mutex::new(
             None::<(String, axum::http::HeaderMap)>,
         ));
@@ -816,7 +816,6 @@ mod tests {
         entete: Option<&str>,
         du_compte: Value,
     ) -> Value {
-        std::env::set_var("PRESIDIO_URL", "http://127.0.0.1:1"); // NER indisponible → regex
         let vu = Arc::new(std::sync::Mutex::new(None::<String>));
         let note = vu.clone();
         let port = cible(Router::new().fallback(move |entetes: axum::http::HeaderMap, recu: String| {
@@ -948,7 +947,6 @@ mod tests {
     /// sinon le lecteur d'un flux voit passer « [EMA » puis « IL_1] ».
     #[tokio::test]
     async fn proxy_restitue_un_flux_sse_meme_jeton_coupe_en_deux() {
-        std::env::set_var("PRESIDIO_URL", "http://127.0.0.1:1");
         let port = cible(Router::new().route(
             "/flux",
             get(|| async {
@@ -1073,7 +1071,6 @@ mod tests {
     /// invalide et coupe l'événement SSE en deux.
     #[tokio::test]
     async fn proxy_flux_sse_reste_du_json_quand_la_valeur_porte_un_saut_de_ligne() {
-        std::env::set_var("PRESIDIO_URL", "http://127.0.0.1:1");
         let app = app(state(0));
         let cle = compte(&app).await;
         let (s, p) = call(
@@ -1103,7 +1100,6 @@ mod tests {
     /// ferme la chaîne JSON qui la porte.
     #[tokio::test]
     async fn proxy_flux_sse_reste_du_json_quand_la_valeur_porte_un_guillemet() {
-        std::env::set_var("PRESIDIO_URL", "http://127.0.0.1:1");
         let app = app(state(0));
         let cle = compte(&app).await;
         let (s, p) = call(
@@ -1137,7 +1133,6 @@ mod tests {
     /// Le lecteur doit recevoir la valeur, pas les morceaux du jeton.
     #[tokio::test]
     async fn proxy_flux_sse_restitue_un_jeton_reparti_sur_plusieurs_evenements() {
-        std::env::set_var("PRESIDIO_URL", "http://127.0.0.1:1");
         let app = app(state(0));
         let cle = compte(&app).await;
         let (s, p) = call(
@@ -1177,7 +1172,6 @@ mod tests {
     /// (ordre des clés, espaces, nombres).
     #[tokio::test]
     async fn proxy_flux_sse_sans_jeton_est_relaye_a_l_identique() {
-        std::env::set_var("PRESIDIO_URL", "http://127.0.0.1:1");
         let app = app(state(0));
         let cle = compte(&app).await;
         let flux = vec![
@@ -1198,7 +1192,6 @@ mod tests {
     /// événements rester celui du fournisseur.
     #[tokio::test]
     async fn proxy_flux_sse_recolle_un_jeton_par_dessus_un_ping() {
-        std::env::set_var("PRESIDIO_URL", "http://127.0.0.1:1");
         let app = app(state(0));
         let cle = compte(&app).await;
         let (_, p) = call(
@@ -1255,7 +1248,6 @@ mod tests {
     /// être recollé au texte de l'autre.
     #[tokio::test]
     async fn proxy_flux_sse_ne_melange_pas_deux_choix() {
-        std::env::set_var("PRESIDIO_URL", "http://127.0.0.1:1");
         let app = app(state(0));
         let cle = compte(&app).await;
         let (_, p) = call(
@@ -1310,7 +1302,6 @@ mod tests {
     /// doit être restituée comme si elle était arrivée entière.
     #[tokio::test]
     async fn proxy_flux_sse_recolle_une_ligne_coupee_par_le_reseau() {
-        std::env::set_var("PRESIDIO_URL", "http://127.0.0.1:1");
         let app = app(state(0));
         let cle = compte(&app).await;
         let (_, p) = call(
@@ -1340,7 +1331,6 @@ mod tests {
     /// l'événement au milieu de l'adresse.
     #[tokio::test]
     async fn proxy_flux_sse_en_texte_libre_garde_la_valeur_dans_l_evenement() {
-        std::env::set_var("PRESIDIO_URL", "http://127.0.0.1:1");
         let app = app(state(0));
         let cle = compte(&app).await;
         let (_, p) = call(
@@ -1370,7 +1360,6 @@ mod tests {
     /// tout de même restitués.
     #[tokio::test]
     async fn proxy_flux_sse_relaie_une_ligne_geante_sans_la_stocker() {
-        std::env::set_var("PRESIDIO_URL", "http://127.0.0.1:1");
         let app = app(state(0));
         let cle = compte(&app).await;
         let (_, p) = call(
@@ -1402,7 +1391,6 @@ mod tests {
     const ADRESSE: &str = "12 rue des Lilas\n75011 Paris Cedex";
 
     async fn valeurs_delicates(app: &Router, cle: &str) {
-        std::env::set_var("PRESIDIO_URL", "http://127.0.0.1:1");
         let (s, p) = call(
             app,
             "POST",
@@ -1693,7 +1681,6 @@ mod tests {
     /// refuser que relayer en clair).
     #[tokio::test]
     async fn proxy_refuse_cible_inconnue_et_corps_non_inspectable() {
-        std::env::set_var("PRESIDIO_URL", "http://127.0.0.1:1");
         let app = app(state(0));
         let cle = compte(&app).await;
 
@@ -1756,7 +1743,6 @@ mod tests {
 
     #[tokio::test]
     async fn parcours_complet_compte_public() {
-        std::env::set_var("PRESIDIO_URL", "http://127.0.0.1:1"); // NER indisponible → regex
         let app = app(state(0));
 
         // Sans clé → 401.
@@ -1879,7 +1865,6 @@ mod tests {
     /// sous-espace ne se lisait que dans les journaux.
     #[tokio::test]
     async fn la_console_retrouve_le_sous_espace_et_son_jeton() {
-        std::env::set_var("PRESIDIO_URL", "http://127.0.0.1:1"); // NER indisponible → regex
         let app = app(state(0));
 
         let (_, a) = call(
@@ -2527,11 +2512,12 @@ mod tests {
 
     /// Les deux sondes ne disent pas la même chose, et c'est tout l'intérêt.
     ///
-    /// `/health` répond « ok » tant que la passerelle peut travailler — y
-    /// compris en repli regex, NER mort. `/health/ner` est la seule à le voir.
-    /// Aucun Presidio ne tourne pendant les tests : la sonde doit donc échouer.
+    /// `/health` répond « ok » tant que la passerelle tourne et atteint son
+    /// coffre. `/health/ner` dit si les noms sont masqués : sans moteur
+    /// (`NER_MOTEUR=aucun`, le réglage des tests), elle doit donc échouer, et
+    /// dire pourquoi.
     #[tokio::test]
-    async fn la_sonde_ner_echoue_quand_presidio_est_absent() {
+    async fn la_sonde_ner_echoue_quand_les_noms_ne_sont_pas_masques() {
         let app = app(state(0));
 
         let (s, _) = call(&app, "GET", "/health", None, json!({})).await;
@@ -2540,6 +2526,7 @@ mod tests {
         let (s, e) = call(&app, "GET", "/health/ner", None, json!({})).await;
         assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(e["error"], "unavailable");
+        assert!(e["message"].as_str().unwrap().contains("NER_MOTEUR=aucun"), "{e}");
     }
 
     /// La racine mène à la documentation quand elle est publiée, et ne dit rien

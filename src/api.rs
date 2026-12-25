@@ -161,15 +161,16 @@ pub async fn health(State(st): State<AppState>) -> Result<&'static str, AppError
 
 /// Sonde approfondie : vérifie que la détection automatique sert vraiment.
 ///
-/// Séparée de `/health` à dessein. `/health` dit si la passerelle peut
-/// travailler ; celle-ci dit si elle travaille *bien*. Les router ensemble
-/// aurait fait couper le trafic à la première panne du NER — alors qu'une
-/// passerelle en repli regex vaut mieux que pas de passerelle. C'est donc
-/// celle-ci qu'il faut sonder depuis l'orchestrateur ou la supervision : un
-/// `200 ok` sur `/health` n'a jamais rien promis sur les noms et les lieux.
+/// Séparée de `/health` à dessein. `/health` dit si la passerelle tourne et
+/// atteint son coffre : la restitution, elle, n'a pas besoin du NER, et un
+/// orchestrateur qui couperait tout à la première panne de Presidio la ferait
+/// tomber avec. Celle-ci dit si un texte serait masqué : tant qu'elle répond
+/// `503`, `/v1/pseudonymize` et le proxy refusent les textes. Avec
+/// `NER_MOTEUR=aucun` elle répond toujours `503` : les textes passent, mais
+/// leurs noms ne sont pas masqués, et c'est la question qu'on lui pose.
 #[utoipa::path(get, path = "/health/ner", tag = "système",
     responses((status = 200, description = "Détection automatique opérationnelle", body = String),
-              (status = 503, description = "NER injoignable ou muet", body = ErrorBody)))]
+              (status = 503, description = "NER injoignable, muet, ou désactivé (NER_MOTEUR=aucun)", body = ErrorBody)))]
 pub async fn health_ner() -> Result<String, AppError> {
     match ner::sonde().await {
         Ok(n) => Ok(format!("ok — {n} entites detectees sur le texte temoin\n")),

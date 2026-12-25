@@ -22,8 +22,8 @@ PGW_EN_CLAIR=HOSPITAL demande de laisser les établissements lisibles. Le délai
 laissé à Presidio est levé (dix minutes) ; PRESIDIO_TIMEOUT_MS le remet à la
 valeur voulue, 4000 pour celle d'origine.
 PGW_TRACES=1 affiche les avertissements de la passerelle. Sans Presidio
-joignable (PRESIDIO_URL, http://127.0.0.1:5002 par défaut), seule la détection
-intégrée est mesurée.
+joignable (PRESIDIO_URL, http://127.0.0.1:5002 par défaut), la passerelle est
+lancée avec NER_MOTEUR=aucun : seule la détection intégrée est mesurée.
 """
 import ctypes, hashlib, json, os, random, secrets, socket, subprocess, sys, tempfile, time, urllib.request
 
@@ -109,6 +109,10 @@ def memoire_au_plus_haut(processus):
     return None
 
 
+# Rempli plus bas si Presidio ne répond pas.
+MOTEUR = {}
+
+
 def mesurer(binaire, taille):
     if TEXTE == "varie":
         texte = texte_varie(taille)[:taille]
@@ -122,7 +126,7 @@ def mesurer(binaire, taille):
         PRESIDIO_URL=PRESIDIO, PRESIDIO_LANG=os.environ.get("PRESIDIO_LANG", "fr"),
         PRESIDIO_TIMEOUT_MS=os.environ.get("PRESIDIO_TIMEOUT_MS", "600000"),
         DEFAULT_RATE_PER_MIN="0", MAX_BODY_BYTES=str(64 * 2**20), REQUEST_TIMEOUT_SECS="900",
-        PROXY_ALLOWED_HOSTS="none")
+        PROXY_ALLOWED_HOSTS="none", **MOTEUR)
     # Journal dans un fichier : un tube que personne ne lit finit par bloquer la passerelle.
     with tempfile.TemporaryFile() as journal:
         passerelle = subprocess.Popen([os.path.abspath(binaire)], env=environnement, stdout=journal, stderr=journal)
@@ -165,6 +169,8 @@ try:
     urllib.request.urlopen(PRESIDIO + "/health", timeout=5).close()
     print(f"Presidio joignable sur {PRESIDIO}")
 except OSError as erreur:
+    # Sans ce réglage, la passerelle refuserait chaque texte.
+    MOTEUR["NER_MOTEUR"] = "aucun"
     print(f"Presidio injoignable sur {PRESIDIO} ({erreur}) : détection intégrée seule")
 print("\n| Caractères | Durée | Mémoire au plus haut | Jetons | Noms lisibles | Empreinte du résultat |")
 print("|---|---|---|---|---|---|")

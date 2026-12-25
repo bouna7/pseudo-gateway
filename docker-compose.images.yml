@@ -98,6 +98,8 @@ services:
       PROXY_TIMEOUT_SECS: ${PROXY_TIMEOUT_SECS:-120}
       PROXY_TOKEN_HINT: ${PROXY_TOKEN_HINT:-true}
       PRESIDIO_TIMEOUT_MS: ${PRESIDIO_TIMEOUT_MS:-4000}
+      # Vide = Presidio. `aucun` = tourner sans détection des noms, en le sachant.
+      NER_MOTEUR: ${NER_MOTEUR:-}
       # ALLOW_INSECURE n'est VOLONTAIREMENT pas transmis : il desactive la garde
       # qui refuse de demarrer sans clé. Il n'a pas sa place dans un déploiement.
       #

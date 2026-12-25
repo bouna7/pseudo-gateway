@@ -29,11 +29,11 @@ def port_libre():
         return s.getsockname()[1]
 
 
-# Un port fermé : la passerelle s'y heurte comme chez un client sans Presidio.
+# « aucun » : sans ce réglage, une passerelle sans Presidio refuse chaque texte.
 MOTEURS = {
     "presidio": {"PRESIDIO_URL": PRESIDIO, "PRESIDIO_LANG": "fr"},
     "integre": {"NER_MOTEUR": "integre", "NER_MODELE_DIR": str(MODELE), "PRESIDIO_URL": "http://127.0.0.1:9"},
-    "aucun": {"PRESIDIO_URL": f"http://127.0.0.1:{port_libre()}", "PRESIDIO_TIMEOUT_MS": "500"},
+    "aucun": {"NER_MOTEUR": "aucun"},
 }
 
 

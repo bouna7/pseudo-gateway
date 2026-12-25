@@ -23,16 +23,16 @@ services:
   # NER (noms, lieux, organisations) — Microsoft Presidio, en local sur le VPS
   # (aucune donnée ne sort : conforme au positionnement EU/RGPD).
   #
-  # SANS ce conteneur, la passerelle fonctionne sur sa seule détection intégrée
-  # (EMAIL/PHONE/IBAN/CARD/NIR/ADDRESS, sociétés à forme juridique écrite) et logue « NER (Presidio) indisponible » à chaque
-  # appel : les NOMS et VILLES partent en clair au LLM — c'était le cas en
-  # prod depuis le début (constaté le 2026-07-18 via l'aperçu confidentialité).
+  # SANS ce conteneur, la passerelle refuse chaque texte (503) : jusqu'à la
+  # 0.5.31 elle continuait sur sa seule détection intégrée, et les NOMS et
+  # VILLES partaient en clair au LLM — c'était le cas en prod depuis le début
+  # (constaté le 2026-07-18 via l'aperçu confidentialité).
   #
 
 
-   # La détection reste best-effort (src/ner.rs) : le gateway démarre et répond
-  # même si Presidio est down ou encore en train de charger ses modèles
-  # (~30-60 s au premier démarrage). RAM ≈ 2 Go (modèles FR + EN en mémoire).
+   # Le gateway démarre même si Presidio est down ou encore en train de charger
+  # ses modèles (~30-60 s au premier démarrage), mais refuse les textes tant
+  # qu'il ne répond pas (src/ner.rs). RAM ≈ 2 Go (modèles FR + EN en mémoire).
   #
   # Image custom (./presidio) : image officielle + modèle spaCy FRANÇAIS
   # (fr_core_news_lg) — l'officielle seule n'a que l'anglais et rate une
@@ -134,6 +134,8 @@ services:
       PROXY_TIMEOUT_SECS: ${PROXY_TIMEOUT_SECS:-120}
       PROXY_TOKEN_HINT: ${PROXY_TOKEN_HINT:-true}
       PRESIDIO_TIMEOUT_MS: ${PRESIDIO_TIMEOUT_MS:-4000}
+      # Vide = Presidio. `aucun` = tourner sans détection des noms, en le sachant.
+      NER_MOTEUR: ${NER_MOTEUR:-}
       # Toute option ajoutée au service doit être reprise ici : ce qui n'est pas
       # dans cette liste n'atteint jamais le conteneur, même défini côté Dokploy.
       # Derrière Traefik (Dokploy) : l'IP client vient de X-Forwarded-For.

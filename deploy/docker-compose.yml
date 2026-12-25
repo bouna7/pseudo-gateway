@@ -14,9 +14,11 @@
 #      API sur http://localhost:8080 (PGW_PORT pour changer), documentation sur /docs,
 #      console sur /admin/ui (elle demande ADMIN_API_KEY, dans le même .env).
 #
-# Machine avec peu de RAM (< 3 Go) : `docker compose up -d redis gateway` démarre
-# sans Presidio — seuls emails / téléphones / IBAN / cartes et les `custom_terms`
-# sont alors masqués (les noms ne le sont PAS automatiquement).
+# Machine avec peu de RAM (< 3 Go) : ajouter `NER_MOTEUR=aucun` dans .env, puis
+# `docker compose up -d redis gateway` démarre sans Presidio — seuls emails /
+# téléphones / IBAN / cartes et les `custom_terms` sont alors masqués (les noms
+# ne le sont PAS). Sans ce réglage, chaque texte est refusé (503) tant que
+# Presidio ne répond pas.
 services:
   redis:
     image: redis:7-alpine

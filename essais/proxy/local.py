@@ -175,7 +175,7 @@ with tempfile.TemporaryFile() as journal:
         passerelle.wait(10)
         serveur.shutdown()
     journal.seek(0)
-    pannes = journal.read().decode("utf-8", "replace").count("NER (Presidio) indisponible")
+    pannes = journal.read().decode("utf-8", "replace").count("détection des noms interrompue")
 
 if pannes:
     print(f"\nPresidio en panne pendant l'essai ({pannes} appels) : résultats non concluants")

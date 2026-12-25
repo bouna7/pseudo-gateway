@@ -282,14 +282,18 @@ Deux niveaux de détection :
    française). S'y ajoutent les sociétés dont la forme juridique est écrite
    (« Atelier Morel SAS », « la SARL Durand »), reconnues sans modèle. Ce
    niveau fonctionne toujours, même avec le binaire seul.
-2. **NER Presidio** (optionnel) : PERSON, ORG, LOCATION… détectés automatiquement
-   si le service Presidio tourne (voir `integrations/ner/`). Lancez-le avec
-   `docker compose up -d`. Si Presidio est indisponible, la passerelle continue
-   sans erreur (niveau 1 + `custom_terms` seulement) : **les noms de
-   personnes, les villes et les sociétés sans forme juridique écrite partent
-   alors en clair**, sauf ceux que l'appelant fournit.
+2. **NER Presidio** : PERSON, ORG, LOCATION… détectés automatiquement par le
+   service Presidio (voir `integrations/ner/`). Lancez-le avec
+   `docker compose up -d`. **Tant que Presidio ne répond pas, le texte est
+   refusé** (`503`) : rien n'est masqué à moitié, rien n'est transmis. Jusqu'à
+   la 0.5.31, la passerelle continuait sans lui et les noms partaient en clair
+   sous un code `200`.
    Sans Docker, le **détecteur intégré** fait ce travail dans le programme
    lui-même : voir « Détecter les noms sans Docker ».
+   Pour tourner sans aucune détection des noms, il faut l'écrire :
+   `NER_MOTEUR=aucun`. Le niveau 1 et vos propres termes restent masqués, les
+   noms de personnes, les villes et les sociétés sans forme juridique écrite
+   partent en clair, et `/health/ner` répond `503` pour le rappeler.
 3. **Vos propres termes** (`custom_terms`) : tout ce que vous voulez masquer en
    plus — un nom de projet, un code client, un nom que la détection aurait pu
    manquer. Chaque terme a un `type`, que vous choisissez librement et qui
@@ -357,12 +361,12 @@ caractères, 23,7 s et 23 Mo pour un million, aucun nom lisible. Sur tous les
 textes essayés, le masquage est le même qu'avec un seul appel.
 
 Le délai vaut désormais pour chaque morceau (0,4 s sur la machine de mesure).
-**Si Presidio cesse de répondre en route, la passerelle répond quand même** :
-les noms déjà trouvés sont masqués dans tout le texte, ceux qui n'apparaissent
-que plus loin partent en clair, et un avertissement au journal dit combien de
-morceaux ont été lus. Un texte qui contient des mots en capitales est lu deux
-fois : 23 s pour 500 000 caractères, et au-delà la requête dépasse
-`REQUEST_TIMEOUT_SECS` (30 s par défaut) et échoue.
+**Si Presidio cesse de répondre en route, le texte entier est refusé** (`503`),
+et le journal dit combien de morceaux avaient été lus. Vérifié le 25/12/2026
+sur 250 000 caractères : Presidio absent ou trop lent, la réponse est un refus ;
+Presidio joignable, aucun nom ne reste lisible. Un texte qui contient des mots
+en capitales est lu deux fois : 23 s pour 500 000 caractères, et au-delà la
+requête dépasse `REQUEST_TIMEOUT_SECS` (30 s par défaut) et échoue.
 
 Dans un tableau extrait d'un PDF, l'étiquette et la valeur se suivent sur une
 ligne. L'étiquette reste lisible et seule la valeur est jetonnée :
@@ -512,11 +516,12 @@ Le service `presidio` des deux fichiers est **désactivé par défaut** (profil
 `ner-compose`). Constaté le 2026-11-11 en production : un conteneur presidio
 créé par `docker compose` n'amorce jamais son worker gunicorn — son journal
 s'arrête après `Control socket listening`, sans `Booting worker` et sans
-erreur. Le port écoute, aucune requête n'est servie, et la passerelle retombe
-**en silence** sur sa seule détection intégrée : e-mails, téléphones, IBAN,
-cartes, numéros de sécurité sociale, adresses postales et sociétés à forme
-juridique écrite restent masqués, mais les noms de personnes, les villes et les
-autres organisations partent en clair au modèle. Deux fuites de ce genre ont duré 2 h 45 et 45 min.
+erreur. Le port écoute, aucune requête n'est servie. Jusqu'à la 0.5.31, la
+passerelle retombait alors **en silence** sur sa seule détection intégrée, et
+les noms de personnes, les villes et les autres organisations partaient en
+clair au modèle : deux fuites de ce genre ont duré 2 h 45 et 45 min. Depuis,
+elle refuse les textes (`503`) tant que Presidio ne détecte pas : la panne se
+voit, et rien ne part.
 
 Le même conteneur, la même image et la même variable d'environnement lancés par
 `docker run` servent correctement — vérifié six fois, en faisant varier l'image,
@@ -627,7 +632,7 @@ clé (`ALLOW_INSECURE=true` pour passer outre en local).
 | 6 | `/admin/*` réservé à votre réseau, ou `ADMIN_API_KEY` longue et tournée régulièrement | Ces routes créent des comptes et des clés |
 | 7 | `ENABLE_DOCS=false` et `ENABLE_ADMIN_UI=false` si vous ne publiez ni la documentation ni la console | Hors des fichiers compose de ce dépôt, les deux sont ouvertes par défaut |
 | 8 | Sauvegarde de Redis **et** des clés de chiffrement | Les blobs sans leur clé sont irrécupérables |
-| 9 | `GET /health/ner` répond **200** après chaque déploiement | `/health` répond « ok » même avec un NER mort : seule la détection intégrée (e-mail, téléphone, IBAN, carte, NIR, adresse, société à forme juridique écrite) masquerait encore, les noms de personnes et les villes partiraient en clair |
+| 9 | `GET /health/ner` répond **200** après chaque déploiement | `/health` répond « ok » même avec un NER mort : les textes seraient alors tous refusés (`503`). Et avec `NER_MOTEUR=aucun`, les noms de personnes et les villes partent en clair : `/health/ner` répond `503` pour le dire |
 | 10 | Un `tenant_id` par utilisateur ou par dossier, si l'application a plusieurs utilisateurs | Dans un espace partagé, chacun peut faire restituer les jetons des autres — voir [à chacun son espace de jetons](#plusieurs-utilisateurs--à-chacun-son-espace-de-jetons) |
 | 11 | `PROXY_ALLOWED_HOSTS` réduit aux fournisseurs utilisés, sans `localhost` (`none` si le proxy ne sert pas) | Par défaut, tout détenteur d'une clé peut joindre les services locaux de la machine par le proxy |
 
@@ -736,9 +741,18 @@ répond alors plus rien. Les fichiers compose de production de ce dépôt
 (`docker-compose.yml`, `docker-compose.images.yml`) les éteignent déjà, sauf
 réglage contraire. Après toute modification du `.env`, relancez le service
 (`docker compose up -d`, ou relancez le binaire).
-Sans Redis ni Presidio, le service démarre quand même : coffre en mémoire et
-détection intégrée seule (e-mail, téléphone, IBAN, carte, numéro de sécurité sociale, adresse postale, société à forme juridique écrite), sans les noms de personnes ni les villes.
-Pour masquer aussi les noms sans installer Presidio, voir la section suivante.
+Sans Redis, le service démarre quand même, avec un coffre en mémoire.
+
+**Sans Presidio, il faut choisir** : le service démarre, mais refuse chaque
+texte (`503`) tant qu'aucun moteur ne cherche les noms. `gen-keys` écrit les
+deux choix en commentaire dans `.env` ; décommentez-en un :
+
+- `NER_MOTEUR=integre` masque aussi les noms, sans Presidio : voir la section
+  suivante ;
+- `NER_MOTEUR=aucun` s'en passe : restent masqués e-mail, téléphone, IBAN,
+  carte, numéro de sécurité sociale, adresse postale, société à forme juridique
+  écrite et vos propres termes. **Les noms de personnes et les villes partent
+  en clair.**
 
 ### Détecter les noms sans Docker (détecteur intégré)
 
@@ -782,9 +796,8 @@ curl http://localhost:8080/health/ner
 **Ce moteur ne laisse pas partir les noms en silence.** Si le modèle manque, est
 abîmé, ou si le réglage est mal écrit (`NER_MOTEUR=intgre`), le service **refuse
 de démarrer** et dit pourquoi. S'il tombe en cours de route, la requête est
-refusée (`503`) au lieu d'être transmise à moitié masquée. Avec Presidio, à
-l'inverse, la passerelle continue sans lui : c'est le comportement historique,
-inchangé.
+refusée (`503`) au lieu d'être transmise à moitié masquée. Presidio suit la
+même règle : sans réponse de sa part, le texte est refusé.
 
 **Limites connues**, mesurées le 24/12/2026 (`essais/detection/`) :
 
@@ -1274,7 +1287,7 @@ des octets chiffrés et des **index aveugles**.
   (jamais de valeur en clair), endpoint `GET /health`. `GET /health/ner`
   sonde en plus la détection automatique et répond `503` si elle est muette :
   c'est celle-là qu'il faut surveiller, `/health` répondant « ok » alors que
-  les noms et les lieux partiraient en clair.
+  chaque texte serait refusé.
 
 **Coffre persistant** : `VAULT_STORE=redis` bascule sur `RedisVaultStore` (création
 de jeton atomique via script Lua, clés namespacées `pg:{tenant}:…`). Le jeton survit
