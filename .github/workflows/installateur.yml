@@ -1,0 +1,63 @@
+# Construit l'installateur Windows et l'essaie de bout en bout sur une machine
+# neuve, sans rien publier : installation silencieuse, masquage réel d'un nom,
+# réinstallation par-dessus, arrêt, relance, désinstallation.
+#
+# La passerelle n'est pas recompilée : on prend celle de la dernière version
+# publiée, qui porte le détecteur de noms. L'essai dure ainsi quelques minutes
+# au lieu d'une demi-heure, et c'est bien l'installateur qu'il vérifie.
+#
+# L'installateur construit reste disponible sept jours dans les « Artifacts »
+# de l'exécution, pour l'essayer à la main (double-clic) avant une publication.
+#
+# Déclenchement : à la main, ou par un push sur une branche de préparation.
+# Jamais sur `main` ni sur un tag : release.yml reste seul à publier.
+name: installateur
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ["installateur/**"]
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Tests du lanceur
+        working-directory: windows/lanceur
+        run: cargo test --locked
+      - name: Passerelle de la dernière version publiée
+        shell: pwsh
+        run: |
+          $base = "https://github.com/${{ github.repository }}/releases/latest/download"
+          $zip = 'pseudo-gateway-x86_64-pc-windows-msvc.zip'
+          Invoke-WebRequest "$base/$zip" -OutFile $zip
+          Invoke-WebRequest "$base/SHA256SUMS" -OutFile SHA256SUMS
+          $attendue = ((Get-Content SHA256SUMS | Where-Object { $_ -match " $([regex]::Escape($zip))$" }) -split '\s+')[0]
+          $obtenue = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLower()
+          if (-not $attendue -or $attendue -ne $obtenue) { throw "Empreinte de $zip invalide" }
+          Expand-Archive $zip -DestinationPath publie
+      - name: Inno Setup
+        shell: pwsh
+        run: |
+          $present = (Get-Command iscc -ErrorAction SilentlyContinue) -or (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")
+          if (-not $present) { choco install innosetup --no-progress -y }
+      - name: Construire l'installateur
+        shell: pwsh
+        run: ./windows/construire.ps1 -Passerelle publie/pseudo-gateway-x86_64-pc-windows-msvc/pseudo-gateway.exe
+      - name: Essayer l'installateur
+        shell: pwsh
+        run: ./windows/essai-installateur.ps1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Pseudon-Installation
+          path: windows/sortie/Pseudon-Installation.exe
+          retention-days: 7
+          compression-level: 0
+          if-no-files-found: warn

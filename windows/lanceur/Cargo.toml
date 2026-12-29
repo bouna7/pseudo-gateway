@@ -1,0 +1,24 @@
+# Lanceur de Pseudon pour Windows : `pseudon.exe`, posé par l'installateur à
+# côté de `pseudo-gateway.exe`. Il prépare les réglages, démarre la passerelle
+# sans fenêtre noire, l'arrête, et ouvre la page de bienvenue.
+#
+# Paquet à part, sans aucune dépendance : il ne touche ni au `Cargo.lock` de la
+# passerelle ni à ses images Docker, et se compile en quelques secondes.
+[package]
+name = "pseudon-lanceur"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "pseudon"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
+panic = "abort"
+
+# Ce paquet est sa propre racine : cargo ne remonte pas vers la passerelle.
+[workspace]

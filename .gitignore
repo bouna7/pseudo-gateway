@@ -9,3 +9,8 @@
 *.swp
 .idea/
 .vscode/
+
+# Installateur Windows : compilation du lanceur, fichiers assembles, resultat
+/windows/lanceur/target
+/windows/preparation
+/windows/sortie

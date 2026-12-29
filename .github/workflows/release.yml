@@ -5,6 +5,8 @@
 #     client sans Docker n'a aucun moyen de masquer les noms. Il ne sert que si
 #     l'on pose NER_MOTEUR=integre ; le workflow `ner-integre` vérifie cette
 #     compilation avant un tag ;
+#   - l'installateur Windows `Pseudon-Installation.exe` (double-clic, sans
+#     terminal ; voir `windows/`), essayé de bout en bout avant d'être joint ;
 #   - l'image multi-arch ghcr.io/<owner>/pseudo-gateway (amd64 + arm64) ;
 #   - l'image NER ghcr.io/<owner>/pseudo-gateway-presidio (amd64 + arm64).
 #
@@ -119,6 +121,40 @@ jobs:
           name: bin-x86_64-apple-darwin
           path: dist/pseudo-gateway-x86_64-apple-darwin.tar.gz
 
+  # Installateur Windows : pour qui n'ouvre pas de terminal. Tâche à part, et la
+  # Release n'attend pas sa réussite : un installateur qui ne se construit pas
+  # ne doit pas retenir les binaires, comme pour macOS. Il reprend le binaire
+  # x64 compilé plus haut, y joint le modèle des noms, et n'est joint à la
+  # Release qu'après un essai complet sur cette machine neuve (installation,
+  # masquage réel d'un nom, mise à jour, arrêt, désinstallation).
+  installateur-windows:
+    needs: binaries
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/download-artifact@v4
+        with:
+          name: bin-x86_64-pc-windows-msvc
+          path: publie
+      - name: Inno Setup
+        shell: pwsh
+        run: |
+          $present = (Get-Command iscc -ErrorAction SilentlyContinue) -or (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")
+          if (-not $present) { choco install innosetup --no-progress -y }
+      - name: Construire et essayer l'installateur
+        shell: pwsh
+        run: |
+          Expand-Archive publie/pseudo-gateway-x86_64-pc-windows-msvc.zip -DestinationPath publie
+          ./windows/construire.ps1 -Passerelle publie/pseudo-gateway-x86_64-pc-windows-msvc/pseudo-gateway.exe -Sortie dist
+          ./windows/essai-installateur.ps1 -Installateur dist/Pseudon-Installation.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bin-installateur-windows
+          path: dist/Pseudon-Installation.exe
+          compression-level: 0
+
   # La Release attend la fin de la tâche macOS, mais plus sa réussite : le
   # 22/12/2026, la 0.5.21 est restée sans Release après trois essais, GitHub
   # n'ayant attribué aucune machine macOS (« not acquired by Runner »). Elle
@@ -127,7 +163,7 @@ jobs:
   # ensuite à la même Release. `always()` est nécessaire : sans lui, une tâche
   # dont un prérequis a échoué est sautée.
   github-release:
-    needs: [binaries, binaries-macos]
+    needs: [binaries, binaries-macos, installateur-windows]
     if: always() && startsWith(github.ref, 'refs/tags/v') && needs.binaries.result == 'success'
     runs-on: ubuntu-24.04
     steps:
@@ -144,6 +180,9 @@ jobs:
           cp .env.example dist/env.example
           if ! ls dist/pseudo-gateway-*-apple-darwin.tar.gz > /dev/null 2>&1; then
             echo "::warning::Release publiée sans les binaires macOS : relancer « Re-run failed jobs » pour les ajouter."
+          fi
+          if [ ! -f dist/Pseudon-Installation.exe ]; then
+            echo "::warning::Release publiée sans l'installateur Windows : relancer « Re-run failed jobs » pour l'ajouter."
           fi
           cd dist && sha256sum * > SHA256SUMS
       - uses: softprops/action-gh-release@v2

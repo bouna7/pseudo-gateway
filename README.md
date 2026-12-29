@@ -655,6 +655,36 @@ qui publie les binaires dans une Release et les images multi-arch sur GHCR :
 git tag v0.2.0 && git push origin v0.2.0
 ```
 
+**Windows, sans terminal — l'installateur.** Pour qui n'est pas développeur :
+téléchargez
+[`Pseudon-Installation.exe`](https://github.com/bouna7/pseudo-gateway/releases/latest/download/Pseudon-Installation.exe)
+et double-cliquez. Le fichier est gros (le modèle qui reconnaît les noms,
+270 Mo, est dedans) : l'installation ne télécharge plus rien. L'assistant est en
+français, ne pose aucune question technique et ne demande pas les droits
+d'administrateur. À la fin :
+
+- Pseudon tourne **sans fenêtre** et redémarre avec Windows ;
+- ses clés sont créées, et les noms sont masqués par le détecteur intégré : ni
+  Docker ni Presidio ;
+- une page de bienvenue donne l'adresse (`http://127.0.0.1:18080`, ou le
+  premier port libre à sa suite), la clé, et l'adresse à mettre dans une
+  application pour OpenAI, Anthropic ou Gemini ;
+- le menu Démarrer porte « Pseudon » (rouvre cette page, relance au besoin) et
+  « Arrêter Pseudon ».
+
+> Au premier lancement, Windows peut afficher « Windows a protégé votre
+> ordinateur » : l'installateur n'est pas signé par un certificat d'éditeur.
+> Cliquez sur « Informations complémentaires », puis « Exécuter quand même ».
+> Pour vérifier le fichier, son empreinte SHA-256 est dans `SHA256SUMS`, sur la
+> page de la version.
+
+Les réglages (`.env`) et le journal (`journal.txt`) sont dans
+`%LOCALAPPDATA%\Pseudon`. Pour mettre à jour, lancez le nouvel installateur :
+les clés sont conservées. La désinstallation se fait depuis les Paramètres de
+Windows et demande s'il faut effacer les clés. Windows 10 ou 11, x64 (sur
+ARM64, par émulation). Le coffre des jetons est en mémoire : il suffit au proxy,
+qui masque et restitue dans le même appel. Sources et essais : [`windows/`](windows/).
+
 **Option 1 — Docker, tout-en-un (Redis + Presidio + passerelle)** : aucune compilation.
 `gen-keys` écrit **directement** le fichier `.env` : il n'y a rien à copier ni à coller.
 
@@ -1320,9 +1350,12 @@ pseudo-gateway/
 ├── README.md
 ├── Dockerfile.release   # image multi-arch à partir des binaires de release
 ├── install.sh / install.ps1
+├── windows/             # installateur Windows : lanceur sans fenêtre (pseudon.exe),
+│                        # script Inno Setup, construction et essai de bout en bout
 ├── deploy/docker-compose.yml   # pile tout-en-un à partir des images GHCR
 ├── .github/workflows/   # ci.yml (tests 3 OS) + release.yml (binaires + images)
 │                        # + ner-integre.yml (compile l'option sur les six cibles)
+│                        # + installateur.yml (construit et essaie l'installateur Windows)
 ├── modele-ner/          # vocabulaire du détecteur intégré, origine et licence du modèle
 └── src/
     ├── main.rs          # démarrage : configuration, stores, sous-commandes

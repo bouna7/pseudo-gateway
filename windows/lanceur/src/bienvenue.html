@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pseudon est prêt</title>
+<style>
+  :root { --bleu: #2457c5; --or: #b7791f; --texte: #1b2233; --doux: #5b6478; --trait: #dfe3ec; --fond: #f5f7fb; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--fond); color: var(--texte); font: 16px/1.55 "Segoe UI", system-ui, sans-serif; }
+  main { max-width: 760px; margin: 0 auto; padding: 32px 20px 48px; }
+  h1 { font-size: 30px; margin: 0 0 6px; letter-spacing: -0.5px; }
+  h1 .c { color: var(--bleu); }
+  h2 { font-size: 18px; margin: 0 0 8px; }
+  p { margin: 0 0 12px; }
+  section { background: #fff; border: 1px solid var(--trait); border-radius: 12px; padding: 20px 22px; margin-top: 18px; }
+  .ok { background: #e7f6ec; border: 1px solid #b6e0c3; color: #14532d; border-radius: 10px; padding: 12px 16px; margin: 14px 0 0; }
+  .note { color: var(--doux); font-size: 14px; margin-bottom: 0; }
+  .ligne { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 0 0 10px; }
+  .ligne .nom { flex: 0 0 150px; font-weight: 600; }
+  code { background: #eef1f7; border: 1px solid var(--trait); border-radius: 6px; padding: 5px 8px; font: 14px Consolas, "Cascadia Mono", monospace; word-break: break-all; }
+  .ligne code { flex: 1 1 260px; }
+  button { font: inherit; font-size: 14px; border: 1px solid var(--bleu); background: #fff; color: var(--bleu); border-radius: 6px; padding: 5px 12px; cursor: pointer; }
+  button:hover { background: var(--bleu); color: #fff; }
+  button.fait { border-color: #14532d; background: #14532d; color: #fff; }
+  a { color: var(--bleu); }
+  ul { margin: 0; padding-left: 20px; }
+  li { margin-bottom: 8px; }
+  footer { color: var(--doux); font-size: 14px; margin-top: 22px; text-align: center; }
+</style>
+</head>
+<body>
+<main>
+  <h1><span class="c">[</span>pseudon<span class="c">]</span> est prêt</h1>
+  <p class="ok">Pseudon tourne sur cet ordinateur et reconnaît les noms. C'est vérifié à chaque démarrage, avant d'afficher cette page.</p>
+
+  <section>
+    <h2>1. Votre adresse et votre clé</h2>
+    <p>Ce sont les deux informations à donner à l'application qui parlera à Pseudon.</p>
+    <div class="ligne">
+      <span class="nom">Adresse</span>
+      <code id="adresse">http://127.0.0.1:{{PORT}}</code>
+      <button type="button" data-copie="adresse">Copier</button>
+    </div>
+    <div class="ligne">
+      <span class="nom">Clé</span>
+      <code id="cle" data-secret="{{CLE}}">••••••••••••••••</code>
+      <button type="button" data-voir="cle">Afficher</button>
+      <button type="button" data-copie="cle">Copier</button>
+    </div>
+    <p class="note">Gardez cette clé pour vous : elle donne accès à votre Pseudon.</p>
+  </section>
+
+  <section>
+    <h2>2. Brancher une application</h2>
+    <p>Dans une application qui laisse choisir l'adresse du fournisseur (souvent appelée « base URL »), mettez l'une des adresses ci-dessous à la place de l'adresse habituelle.</p>
+    <div class="ligne">
+      <span class="nom">OpenAI (GPT)</span>
+      <code id="openai">http://127.0.0.1:{{PORT}}/proxy/api.openai.com/v1</code>
+      <button type="button" data-copie="openai">Copier</button>
+    </div>
+    <div class="ligne">
+      <span class="nom">Anthropic (Claude)</span>
+      <code id="anthropic">http://127.0.0.1:{{PORT}}/proxy/api.anthropic.com</code>
+      <button type="button" data-copie="anthropic">Copier</button>
+    </div>
+    <div class="ligne">
+      <span class="nom">Google (Gemini)</span>
+      <code id="gemini">http://127.0.0.1:{{PORT}}/proxy/generativelanguage.googleapis.com</code>
+      <button type="button" data-copie="gemini">Copier</button>
+    </div>
+    <p>L'application garde sa propre clé OpenAI, Anthropic ou Google. Elle doit seulement envoyer en plus l'en-tête <code>X-Api-Key</code> avec la clé de l'étape 1.</p>
+    <p class="note">Pseudon remplace les données personnelles par des jetons avant l'envoi, puis remet les vraies valeurs dans la réponse. Il masque ce qu'il reconnaît : un nom peut encore lui échapper.</p>
+  </section>
+
+  <section>
+    <h2>3. Vérifier et régler</h2>
+    <ul>
+      <li><a href="http://127.0.0.1:{{PORT}}/health/ner">Vérifier maintenant</a> : la page qui s'ouvre doit commencer par « ok ».</li>
+      <li><a href="http://127.0.0.1:{{PORT}}/admin/ui">Console d'administration</a> : comptes, clés et consommation. Elle demande la clé d'administration :
+        <div class="ligne" style="margin-top:8px">
+          <code id="admin" data-secret="{{CLE_ADMIN}}">••••••••••••••••</code>
+          <button type="button" data-voir="admin">Afficher</button>
+          <button type="button" data-copie="admin">Copier</button>
+        </div>
+      </li>
+      <li><a href="http://127.0.0.1:{{PORT}}/docs">Documentation de l'API</a>, pour les développeurs.</li>
+    </ul>
+  </section>
+
+  <section>
+    <h2>4. Arrêter ou relancer</h2>
+    <p>Pseudon démarre tout seul à l'ouverture de Windows, sans fenêtre.</p>
+    <ul>
+      <li>Pour l'arrêter : menu Démarrer, puis « Arrêter Pseudon ».</li>
+      <li>Pour le relancer et revoir cette page : menu Démarrer, puis « Pseudon ».</li>
+    </ul>
+    <p class="note" style="margin-top:12px">Vos réglages (<code>.env</code>) et le journal (<code>journal.txt</code>) sont dans le dossier <code>{{DOSSIER}}</code>.</p>
+  </section>
+
+  <footer>Pseudon {{VERSION}} · <a href="https://pseudon.fr">pseudon.fr</a></footer>
+</main>
+<script>
+  // Les clés restent masquées tant qu'on ne les demande pas : quelqu'un peut
+  // regarder l'écran.
+  function texteDe(id) {
+    var e = document.getElementById(id);
+    return e.dataset.secret || e.textContent;
+  }
+  document.querySelectorAll('[data-voir]').forEach(function (b) {
+    b.addEventListener('click', function () {
+      var e = document.getElementById(b.dataset.voir);
+      var cache = b.textContent === 'Afficher';
+      e.textContent = cache ? e.dataset.secret : '••••••••••••••••';
+      b.textContent = cache ? 'Masquer' : 'Afficher';
+    });
+  });
+  document.querySelectorAll('[data-copie]').forEach(function (b) {
+    b.addEventListener('click', function () {
+      var texte = texteDe(b.dataset.copie);
+      var fini = function () {
+        b.textContent = 'Copié';
+        b.classList.add('fait');
+        setTimeout(function () { b.textContent = 'Copier'; b.classList.remove('fait'); }, 1500);
+      };
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(texte).then(fini, function () { ancienneCopie(texte); fini(); });
+      } else {
+        ancienneCopie(texte);
+        fini();
+      }
+    });
+  });
+  // Une page ouverte depuis un fichier n'a pas toujours accès au presse-papiers moderne.
+  function ancienneCopie(texte) {
+    var zone = document.createElement('textarea');
+    zone.value = texte;
+    document.body.appendChild(zone);
+    zone.select();
+    document.execCommand('copy');
+    document.body.removeChild(zone);
+  }
+</script>
+</body>
+</html>
