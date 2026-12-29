@@ -144,6 +144,7 @@ jobs:
           $present = (Get-Command iscc -ErrorAction SilentlyContinue) -or (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")
           if (-not $present) { choco install innosetup --no-progress -y }
       - name: Construire et essayer l'installateur
+        timeout-minutes: 20
         shell: pwsh
         run: |
           Expand-Archive publie/pseudo-gateway-x86_64-pc-windows-msvc.zip -DestinationPath publie

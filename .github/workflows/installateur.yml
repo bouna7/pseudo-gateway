@@ -51,6 +51,7 @@ jobs:
         shell: pwsh
         run: ./windows/construire.ps1 -Passerelle publie/pseudo-gateway-x86_64-pc-windows-msvc/pseudo-gateway.exe
       - name: Essayer l'installateur
+        timeout-minutes: 12
         shell: pwsh
         run: ./windows/essai-installateur.ps1
       - uses: actions/upload-artifact@v4

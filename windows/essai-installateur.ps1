@@ -32,8 +32,17 @@ function Verifier([bool]$condition, [string]$quoi) {
     if (-not $condition) { throw "ECHEC : $quoi" }
     Write-Host "   ok  $quoi"
 }
+# Pas de « Start-Process -Wait » : il attend aussi les processus lances par
+# celui qu'on demarre. Or l'installateur et « pseudon demarrer » laissent
+# justement la passerelle tourner : l'attente ne finirait jamais.
 function Lancer([string]$fichier, [string[]]$arguments) {
-    (Start-Process -FilePath $fichier -ArgumentList $arguments -Wait -PassThru).ExitCode
+    $processus = Start-Process -FilePath $fichier -ArgumentList $arguments -PassThru
+    $null = $processus.Handle   # sans quoi le code de sortie n'est pas lisible apres coup
+    if (-not $processus.WaitForExit(300000)) {
+        $processus.Kill()
+        throw "ECHEC : $fichier $arguments ne s'est pas termine en 5 minutes"
+    }
+    $processus.ExitCode
 }
 function Installer {
     $journal = Join-Path $env:TEMP 'pseudon-installation.log'
